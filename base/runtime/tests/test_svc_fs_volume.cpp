@@ -292,6 +292,93 @@ NXTEST(journal_crash_inside_apply_rolls_forward) {
     CHECK_EQ(read_all(v, "/c"), std::string("3"));
 }
 
+NXTEST(journal_recovery_failure_is_retryable) {
+    TempDir t("recoverretry");
+    const auto root = t.root("save");
+    const auto marker = t.p / "save.commit";
+    const auto staged = t.p / ("save.work." + std::to_string(nxrt::os::process::pid())) / "Slot00";
+    {
+        Volume v(root, true, false, 0);
+        CHECK(put(v, "/Slot00", "new"));
+        Volume::set_crash_point_for_tests(1);
+        CHECK(v.commit() != 0);
+        Volume::set_crash_point_for_tests(0);
+        CHECK(!v.ok());
+        CHECK(v.create_file("/later", 0) != 0);
+        CHECK(v.commit() != 0);
+    }
+    stdfs::create_directory(t.p / "save" / "Slot00");
+    {
+        Volume failed(root, true, false, 0);
+        CHECK(!failed.ok());
+        CHECK(failed.commit() != 0);
+    }
+    CHECK(stdfs::exists(marker));
+    CHECK(stdfs::exists(staged));
+    stdfs::remove(t.p / "save" / "Slot00");
+    Volume retry(root, true, false, 0);
+    REQUIRE(retry.ok());
+    CHECK_EQ(read_all(retry, "/Slot00"), std::string("new"));
+    CHECK(!stdfs::exists(marker));
+}
+
+NXTEST(journal_missing_or_short_staging_cannot_be_confused_with_an_old_slot) {
+    TempDir t("missingstage");
+    const auto root = t.root("save");
+    const auto staged = t.p / ("save.work." + std::to_string(nxrt::os::process::pid())) / "Slot00";
+    {
+        Volume v(root, true, false, 0);
+        REQUIRE(put(v, "/Slot00", "old"));
+        REQUIRE(put(v, "/Keep", "old"));
+        REQUIRE(v.commit() == 0);
+        REQUIRE(v.delete_file("/Keep") == 0);
+        REQUIRE(put(v, "/Slot00", "new", false));
+        Volume::set_crash_point_for_tests(1);
+        CHECK(v.commit() != 0);
+        Volume::set_crash_point_for_tests(0);
+    }
+    REQUIRE(stdfs::remove(staged));
+    for (int i = 0; i < 2; ++i) {
+        if (i) std::ofstream(staged) << "n";
+        Volume v(root, true, false, 0);
+        CHECK(!v.ok());
+        CHECK(stdfs::exists(t.p / "save.commit"));
+        CHECK(stdfs::exists(t.p / "save" / "Keep"));
+        CHECK(stdfs::is_regular_file(t.p / "save" / "Slot00"));
+    }
+    std::ofstream(staged) << "new";
+    Volume retry(root, true, false, 0);
+    REQUIRE(retry.ok());
+    CHECK_EQ(read_all(retry, "/Slot00"), std::string("new"));
+    CHECK(!stdfs::exists(t.p / "save" / "Keep"));
+}
+
+NXTEST(journal_legacy_partial_move_remains_recoverable) {
+    TempDir t("oldmarker");
+    const auto root = t.root("save");
+    const auto work = root + ".work.4000000000";
+    stdfs::create_directories(t.p / "save");
+    stdfs::create_directories(t.p / "save.work.4000000000");
+    std::ofstream(t.p / "save" / "A") << "moved";
+    std::ofstream(t.p / "save.work.4000000000" / "B") << "staged";
+    std::ofstream(t.p / "save.commit") << "W " << work << "\nR " << root << "\nF A\nF B\n";
+    Volume retry(root, true, false, 0);
+    REQUIRE(retry.ok());
+    CHECK_EQ(read_all(retry, "/A"), std::string("moved"));
+    CHECK_EQ(read_all(retry, "/B"), std::string("staged"));
+}
+
+NXTEST(journal_bad_decision_preserves_work) {
+    TempDir t("badmarker");
+    stdfs::create_directories(t.p / "save.work.4000000000");
+    std::ofstream(t.p / "save.work.4000000000" / "Slot00") << "new";
+    std::ofstream(t.p / "save.commit") << "incomplete";
+    Volume v(t.root("save"), true, false, 0);
+    CHECK(!v.ok());
+    CHECK(stdfs::exists(t.p / "save.commit"));
+    CHECK(stdfs::exists(t.p / "save.work.4000000000" / "Slot00"));
+}
+
 NXTEST(journal_crash_before_decision_changes_nothing) {
     TempDir t("crash0");
     {

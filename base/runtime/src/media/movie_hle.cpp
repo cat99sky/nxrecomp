@@ -474,7 +474,49 @@ void ext_destroy(Ext* e) {
 }
 
 // The game's destructor call returns at once (S21): the worker may be inside a read and tearing a source down stops its decoder
-// (60 to 80 ms with Media Foundation), which would otherwise stall the game thread that closes the movie. A short-lived thread does the join and the release.
+// (60 to 80 ms with Media Foundation), which would otherwise stall the game thread that closes the movie.
+// A function-local worker is joined before the extractor registry and its mutex
+// are torn down. Detached releases could still erase from g_exts during exit.
+class MovieCloser {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<Ext*> pending;
+    bool closing = false;
+    std::thread worker;
+
+    void run() {
+        log_set_thread_name("movie-close");
+        for (;;) {
+            std::unique_lock lock(mu);
+            cv.wait(lock, [&] { return closing || !pending.empty(); });
+            if (pending.empty()) return;
+            Ext* e = pending.front();
+            pending.pop_front();
+            lock.unlock();
+            ext_destroy(e);
+            delete e;
+        }
+    }
+
+public:
+    MovieCloser() : worker([this] { run(); }) {}
+    ~MovieCloser() {
+        {
+            std::lock_guard lock(mu);
+            closing = true;
+        }
+        cv.notify_one();
+        worker.join();
+    }
+    void enqueue(Ext* e) {
+        {
+            std::lock_guard lock(mu);
+            pending.push_back(e);
+        }
+        cv.notify_one();
+    }
+};
+
 void ext_destroy_async(Ext* e) {
     {
         std::lock_guard<std::mutex> lk(e->m);
@@ -483,11 +525,8 @@ void ext_destroy_async(Ext* e) {
     e->cv_work.notify_all();
     e->cv_data.notify_all();
     try {
-        std::thread([e] {
-            log_set_thread_name("movie-close");
-            ext_destroy(e);
-            delete e;
-        }).detach();
+        static MovieCloser closer;
+        closer.enqueue(e);
     } catch (...) {
         ext_destroy(e);
         delete e;

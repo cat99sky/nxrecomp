@@ -11,6 +11,7 @@
 // The commit/recovery design is smo-recomp runtime/fs/nnfs.c (GPL-3.0), see fs_volume.h.
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -26,6 +27,8 @@
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/os/fs.h"
+#include "nxrt/os/process.h"
 #include "nxrt/services_api.h"
 #include "services_internal.h"
 
@@ -52,6 +55,7 @@ struct FsState {
     std::shared_ptr<const fs::ModOverlay> mods;
     bool mods_loaded = false;
     std::map<std::string, std::weak_ptr<Volume>> saves;
+    std::map<std::string, std::weak_ptr<Volume>> readers;
     std::map<uint64_t, std::string> ids;
 };
 FsState& st() {
@@ -137,38 +141,80 @@ SaveMeta read_meta(const std::string& key) {
     SaveMeta m;
     std::ifstream in(meta_of(key));
     std::string line;
+    unsigned fields = 0;
     while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         const size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
         const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
-        if (k == "size") m.size = std::strtoll(v.c_str(), nullptr, 10);
-        else if (k == "journal") m.journal = std::strtoll(v.c_str(), nullptr, 10);
-        else if (k == "owner") m.owner = std::strtoull(v.c_str(), nullptr, 16);
-        else if (k == "attr") m.attr_hex = v;
-        m.ok = true;
+        const unsigned bit = k == "size" ? 1 : k == "journal" ? 2 : k == "owner" ? 4 : k == "attr" ? 8 : 0;
+        if (!bit) continue;
+        if (fields & bit) return {};
+        fields |= bit;
+        if (k == "attr") {
+            if (v.size() != 128 || v.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return {};
+            m.attr_hex = v;
+        } else {
+            const char* end = v.data() + v.size();
+            const auto parsed = k == "owner" ? std::from_chars(v.data(), end, m.owner, 16)
+                                               : std::from_chars(v.data(), end, k == "size" ? m.size : m.journal);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) return {};
+        }
     }
+    m.ok = in.eof() && !in.bad() && fields == 15 && m.size >= 0 && m.journal >= 0;
     return m;
 }
-void write_meta(const std::string& key, const SaveMeta& m) {
+bool write_meta(const std::string& key, const SaveMeta& m) {
+    // Serialize publication across processes. Never truncate a preexisting
+    // file through a stale temporary link, or rename a directory as metadata.
+    auto lock = os::process::NamedLock::acquire("nxrt_save_metadata", true);
+    if (!lock.held()) return false;
     std::error_code ec;
-    stdfs::create_directories(meta_of(key).parent_path(), ec);
-    const stdfs::path tmp(meta_of(key).string() + ".tmp");
-    {
-        std::ofstream out(tmp, std::ios::trunc);
-        out << "size=" << m.size << "\njournal=" << m.journal << "\nowner=" << std::hex << m.owner << std::dec << "\nattr=" << m.attr_hex << "\n";
+    const auto path = meta_of(key);
+    const auto utf8 = path.u8string();
+    const std::string dst(utf8.begin(), utf8.end()), tmp = dst + ".tmp";
+    const auto stale = stdfs::symlink_status(stdfs::u8path(tmp), ec);
+    if (stale.type() != stdfs::file_type::not_found) {
+        if (ec || !stdfs::is_regular_file(stale) || !stdfs::remove(stdfs::u8path(tmp), ec) || ec) return false;
     }
-    stdfs::rename(tmp, meta_of(key), ec);
+    std::ostringstream out;
+    out << "size=" << m.size << "\njournal=" << m.journal << "\nowner=" << std::hex << m.owner << std::dec << "\nattr=" << m.attr_hex << "\n";
+    const auto bytes = out.str();
+    auto file = os::fs::File::open(tmp, os::fs::kWrite | os::fs::kCreateNew);
+    if (!file.ok() || !file.write_at(0, bytes.data(), bytes.size()) || !file.sync()) return false;
+    file.close();
+    return os::fs::rename_replace(tmp, dst, true);
 }
 
 bool save_exists(const std::string& key) {
     std::error_code ec;
-    return stdfs::exists(meta_of(key), ec) && stdfs::is_directory(root_of(key), ec);
+    return stdfs::is_regular_file(meta_of(key), ec) && stdfs::is_directory(root_of(key), ec);
+}
+
+// Caller holds st().mu. Deletion cannot bypass a live mount or a commit
+// that must finish recovery before any later operation on this save.
+uint32_t delete_save(const std::string& key) {
+    if (!save_exists(key)) return fs::rc::kTargetNotFound;
+    if (!st().saves[key].expired() || !st().readers[key].expired()) return fs::rc::kTargetLocked;
+    std::error_code ec;
+    if (stdfs::exists(stdfs::path(root_of(key).string() + ".commit"), ec) || ec) return fs::rc::kTargetLocked;
+    stdfs::remove_all(root_of(key), ec);
+    if (ec || !stdfs::remove(meta_of(key), ec) || ec) return fs::rc::kGenericFailure;
+    st().saves.erase(key);
+    st().readers.erase(key);
+    st().ids.erase(save_id_of(key));
+    return 0;
 }
 
 uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t owner) {
     const std::string key = save_key(a);
+    std::lock_guard<std::mutex> lk(st().mu);
     if (save_exists(key)) return fs::rc::kPathAlreadyExists;
+    if (size < 0 || journal < 0) return fs::rc::kInvalidArgument;
     std::error_code ec;
+    if (stdfs::exists(meta_of(key), ec) || ec) return fs::rc::kGenericFailure;
+    if (stdfs::exists(root_of(key), ec) && !stdfs::is_empty(root_of(key), ec)) return fs::rc::kGenericFailure;
+    if (ec) return fs::rc::kGenericFailure;
     stdfs::create_directories(root_of(key), ec);
     if (ec) return fs::rc::kGenericFailure;
     SaveMeta m;
@@ -176,8 +222,7 @@ uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t 
     m.journal = journal;
     m.owner = owner ? owner : profile().save_data_owner_id;
     m.attr_hex = hex_of(a.raw, 0x40);
-    write_meta(key, m);
-    std::lock_guard<std::mutex> lk(st().mu);
+    if (!write_meta(key, m)) return fs::rc::kGenericFailure;
     st().ids[save_id_of(key)] = key;
     NXLOG_I("fs", "save data created: %s (%lld bytes, journal %lld)", key.c_str(), static_cast<long long>(size), static_cast<long long>(journal));
     return 0;
@@ -186,12 +231,23 @@ uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t 
 std::shared_ptr<Volume> open_save_volume(const std::string& key, bool read_only) {
     std::lock_guard<std::mutex> lk(st().mu);
     auto it = st().saves.find(key);
-    if (!read_only && it != st().saves.end())
-        if (auto v = it->second.lock()) return v;
+    if (it != st().saves.end()) {
+        if (auto v = it->second.lock()) {
+            if (!v->ok()) return nullptr;
+            if (!read_only) return v;
+        }
+    }
+    if (read_only) {
+        std::error_code ec;
+        if (stdfs::exists(stdfs::path(root_of(key).string() + ".commit"), ec) || ec) return nullptr;
+        if (auto reader = st().readers[key].lock()) return reader;
+    }
     const SaveMeta m = read_meta(key);
+    if (!m.ok) return nullptr;
     auto v = std::make_shared<Volume>(root_of(key).string(), true, read_only, static_cast<uint64_t>(m.size));
     if (!v->ok()) return nullptr;
     if (!read_only) st().saves[key] = v;
+    else st().readers[key] = v;
     st().ids[save_id_of(key)] = key;
     return v;
 }
@@ -524,6 +580,12 @@ void collect_saves(std::vector<std::string>* keys) {
         const auto u8rel = it->path().lexically_relative(base).generic_u8string();
         std::string rel(u8rel.begin(), u8rel.end());
         rel.resize(rel.size() - 5);
+        if (!save_exists(rel)) continue;
+        const auto meta = read_meta(rel);
+        if (!meta.ok) continue;
+        uint8_t raw[0x40];
+        for (size_t i = 0; i < sizeof raw; ++i) raw[i] = static_cast<uint8_t>(std::strtoul(meta.attr_hex.substr(i * 2, 2).c_str(), nullptr, 16));
+        if (save_key(parse_attr(raw)) != rel) continue;
         keys->push_back(rel);
     }
     std::sort(keys->begin(), keys->end());
@@ -565,12 +627,15 @@ uint32_t open_save(uint8_t space, const SaveAttr& a, bool read_only, std::shared
         d.type = 3;
         std::memcpy(d.raw, &d.application_id, 8);
         d.raw[32] = 3;
-        create_save(d, static_cast<int64_t>(p.device_save_size), static_cast<int64_t>(p.device_save_journal), p.save_data_owner_id);
+        const auto rc = create_save(d, static_cast<int64_t>(p.device_save_size), static_cast<int64_t>(p.device_save_journal), p.save_data_owner_id);
+        if (rc && rc != fs::rc::kPathAlreadyExists) return rc;
     }
     // Cache storage (type 5): the console makes it from control.nacp's CacheStorageSize (Ryujinx EnsureApplicationCacheStorage),
     // and titles that only mount it never create it themselves (TargetNotFound otherwise). The size is the title profile's: none by default.
-    if (a.type == 5 && p.cache_save_size > 0 && !save_exists(key))
-        create_save(a, static_cast<int64_t>(p.cache_save_size), static_cast<int64_t>(p.cache_save_journal), p.save_data_owner_id);
+    if (a.type == 5 && p.cache_save_size > 0 && !save_exists(key)) {
+        const auto rc = create_save(a, static_cast<int64_t>(p.cache_save_size), static_cast<int64_t>(p.cache_save_journal), p.save_data_owner_id);
+        if (rc && rc != fs::rc::kPathAlreadyExists) return rc;
+    }
     if (!save_exists(key)) {
         NXLOG_I("fs", "OpenSaveDataFileSystem %s: no such save data", key.c_str());
         return fs::rc::kTargetNotFound;
@@ -613,18 +678,11 @@ std::shared_ptr<Service> make_fsp() {
         return create_save(a, req.arg<int64_t>(0x40), req.arg<int64_t>(0x48), req.arg<uint64_t>(0x58));
     });
     s->add_cmd(25, "DeleteSaveDataFileSystemBySaveDataSpaceId", [](Request& req, Response&) -> uint32_t {
-        std::string key;
-        {
-            std::lock_guard<std::mutex> lk(st().mu);
-            auto it = st().ids.find(req.arg<uint64_t>(8));
-            if (it == st().ids.end()) return fs::rc::kTargetNotFound;
-            key = it->second;
-            st().saves.erase(key);
-        }
-        std::error_code ec;
-        stdfs::remove_all(root_of(key), ec);
-        stdfs::remove(meta_of(key), ec);
-        return 0;
+        std::lock_guard<std::mutex> lk(st().mu);
+        auto it = st().ids.find(req.arg<uint64_t>(8));
+        if (it == st().ids.end()) return fs::rc::kTargetNotFound;
+        const std::string key = it->second;
+        return delete_save(key);
     });
     s->add_cmd(27, "IsExFatSupported", [](Request&, Response& rsp) -> uint32_t {
         rsp.push<uint8_t>(0);
@@ -633,29 +691,19 @@ std::shared_ptr<Service> make_fsp() {
     s->add_cmd(28, "DeleteSaveDataFileSystemBySaveDataAttribute", [](Request& req, Response&) -> uint32_t {
         if (req.in_size < 0x48) return fs::rc::kInvalidArgument;
         const std::string key = save_key(parse_attr(req.in + 8));
-        if (!save_exists(key)) return fs::rc::kTargetNotFound;
-        {
-            std::lock_guard<std::mutex> lk(st().mu);
-            st().saves.erase(key);
-        }
-        std::error_code ec;
-        stdfs::remove_all(root_of(key), ec);
-        stdfs::remove(meta_of(key), ec);
-        return 0;
+        std::lock_guard<std::mutex> lk(st().mu);
+        return delete_save(key);
     });
     s->add_cmd(32, "ExtendSaveDataFileSystem", [](Request& req, Response&) -> uint32_t {
-        std::string key;
-        {
-            std::lock_guard<std::mutex> lk(st().mu);
-            auto it = st().ids.find(req.arg<uint64_t>(8));
-            if (it == st().ids.end()) return fs::rc::kTargetNotFound;
-            key = it->second;
-        }
+        std::lock_guard<std::mutex> lk(st().mu);
+        auto it = st().ids.find(req.arg<uint64_t>(8));
+        if (it == st().ids.end() || !save_exists(it->second)) return fs::rc::kTargetNotFound;
+        const auto& key = it->second;
         SaveMeta m = read_meta(key);
+        if (!m.ok) return fs::rc::kGenericFailure;
         m.size = std::max<int64_t>(m.size, req.arg<int64_t>(16));
         m.journal = std::max<int64_t>(m.journal, req.arg<int64_t>(24));
-        write_meta(key, m);
-        return 0;
+        return write_meta(key, m) ? 0 : fs::rc::kGenericFailure;
     });
     s->add_cmd(33, "DeleteCacheStorage", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
     s->add_cmd(34, "GetCacheStorageSize", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
@@ -692,6 +740,7 @@ std::shared_ptr<Service> make_fsp() {
             key = it->second;
         }
         const SaveMeta m = read_meta(key);
+        if (!m.ok) return fs::rc::kGenericFailure;
         uint8_t e[0x200] = {};
         for (size_t i = 0; i < 0x40 && i * 2 + 1 < m.attr_hex.size(); ++i) e[i] = static_cast<uint8_t>(std::strtoul(m.attr_hex.substr(i * 2, 2).c_str(), nullptr, 16));
         std::memcpy(e + 0x40, &m.owner, 8);
@@ -796,6 +845,7 @@ void fs_reset() {
     st().mods.reset();
     st().mods_loaded = false;
     st().saves.clear();
+    st().readers.clear();
     st().ids.clear();
 }
 
@@ -827,6 +877,7 @@ uint32_t account_save_size(uint64_t uid_hi, uint64_t uid_lo, int64_t* size, int6
     const std::string key = save_key(a);
     if (!save_exists(key)) return fs::rc::kTargetNotFound;
     const SaveMeta m = read_meta(key);
+    if (!m.ok) return fs::rc::kGenericFailure;
     if (size) *size = m.size;
     if (journal) *journal = m.journal;
     return 0;

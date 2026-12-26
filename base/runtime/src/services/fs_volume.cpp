@@ -125,14 +125,24 @@ public:
         std::snprintf(name, sizeof name, "nxrt_save_%016llx", static_cast<unsigned long long>(std::hash<std::string>{}(root)));
         lock_ = os::process::NamedLock::acquire(name, true);
     }
+    bool held() const { return lock_.held(); }
 
 private:
     os::process::NamedLock lock_;
 };
 
-// Applies a decided commit. Marker lines: "W <work folder>", "R <committed folder>", then "D rel" (delete), "M rel" (make folder),
-// "F rel" (move file work -> committed). Every step can be repeated, so a commit interrupted here is finished by running it again.
-// Returns the number of steps, -1 when the marker cannot be read. `stop_after` (> 0) stops after that many steps (crash simulation).
+// A V 2 marker keeps the old W/R and D/M/F lines. It adds an S (length) before
+// each F and a final E (operation count) so missing staging cannot look committed.
+// Never discard a decision on an I/O failure. Keep source files until the whole
+// transaction succeeds, including a replay of a deleted and recreated directory.
+bool sync_directory(const stdfs::path& path) {
+#ifdef _WIN32
+    return true;  // rename_replace uses MOVEFILE_WRITE_THROUGH
+#else
+    return os::fs::sync_path(path.empty() ? "." : to_u8(path));
+#endif
+}
+
 int apply_marker(const stdfs::path& marker, int stop_after = 0) {
     std::ifstream in(marker, std::ios::binary);
     if (!in) return -1;
@@ -140,37 +150,85 @@ int apply_marker(const stdfs::path& marker, int stop_after = 0) {
     stdfs::path work, root;
     int n = 0;
     std::error_code ec;
+    std::vector<std::pair<char, stdfs::path>> ops;
+    bool versioned = false, ended = false;
+    std::string length;
+    std::vector<std::string> lengths;
     while (std::getline(in, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-        if (line.size() < 3) continue;
+        if (line.size() < 3 || line[1] != ' ' || ended) return -1;
         const std::string arg = line.substr(2);
-        if (line[0] == 'W') work = u8(arg);
-        else if (line[0] == 'R') root = u8(arg);
-        else if (work.empty() || root.empty()) continue;
-        else if (line[0] == 'D') {
-            stdfs::remove_all(root / u8(arg), ec);
-            n++;
-        } else if (line[0] == 'M') {
-            stdfs::create_directories(root / u8(arg), ec);
-            n++;
-        } else if (line[0] == 'F') {
-            const stdfs::path a = work / u8(arg), b = root / u8(arg);
-            if (stdfs::exists(a, ec)) {
-                stdfs::create_directories(b.parent_path(), ec);
-                stdfs::rename(a, b, ec);
-                if (ec) {
-                    NXLOG_E("fs", "commit: moving %s failed: %s", arg.c_str(), ec.message().c_str());
-                    return -1;
-                }
+        if (line == "V 2" && !versioned && work.empty()) { versioned = true; continue; }
+        if (line[0] == 'W' && work.empty() && root.empty()) { work = u8(arg); continue; }
+        if (line[0] == 'R' && !work.empty() && root.empty()) { root = u8(arg); continue; }
+        if (versioned && !root.empty()) {
+            if (!length.empty() && line[0] != 'F') return -1;
+            if (line[0] == 'S') { length = arg; continue; }
+            if (line[0] == 'E') {
+                if (arg != std::to_string(ops.size())) return -1;
+                ended = true;
+                continue;
             }
-            n++;
-        } else {
-            continue;
+            if (line[0] == 'F') {
+                if (length.empty()) return -1;
+                lengths.push_back(length);
+                length.clear();
+            }
         }
+        if (root.empty() || (line[0] != 'D' && line[0] != 'M' && line[0] != 'F')) return -1;
+        std::string normalized, guest = "/" + arg;
+        uint32_t error = 0;
+        if (!normalize_path(guest.c_str(), guest.size() + 1, &normalized, &error) || normalized != guest) return -1;
+        ops.emplace_back(line[0], u8(arg));
+    }
+    if (!in.eof() || in.bad() || (versioned && !ended) || root.empty() || stdfs::path(root.string() + ".commit") != marker) return -1;
+    const std::string prefix = to_u8(root) + ".work.";
+    const std::string staging = to_u8(work);
+    if (staging.rfind(prefix, 0) || staging.size() == prefix.size() ||
+        staging.find_first_not_of("0123456789", prefix.size()) != std::string::npos) return -1;
+    in.close();
+    // Validate every staged file before applying even the first tombstone.
+    if (versioned) {
+        size_t index = 0;
+        for (const auto& [op, rel] : ops) {
+            if (op != 'F') continue;
+            const auto path = work / rel;
+            if (!stdfs::is_regular_file(stdfs::symlink_status(path, ec)) || ec) return -1;
+            if (std::to_string(stdfs::file_size(path, ec)) != lengths.at(index++) || ec) return -1;
+        }
+    }
+    for (const auto& [op, rel] : ops) {
+        const auto b = root / rel;
+        if (op == 'D') {
+            stdfs::remove_all(b, ec);
+            if (ec) return -1;
+        } else if (op == 'M') {
+            stdfs::create_directories(b, ec);
+            if (ec) return -1;
+        } else {
+            const auto a = work / rel;
+            const bool present = stdfs::exists(a, ec);
+            if (ec) return -1;
+            if (!present) {
+                // Older versions moved files out of work during this phase.
+                if (versioned || !stdfs::is_regular_file(b, ec) || ec) return -1;
+            } else {
+                stdfs::create_directories(b.parent_path(), ec);
+                if (ec) return -1;
+                const auto tmp = stdfs::path(marker.string() + ".install");
+                stdfs::remove(tmp, ec);
+                if (ec) return -1;
+                // Existing open handles must not modify the committed inode.
+                if (!stdfs::copy_file(a, tmp, ec) || ec || !os::fs::sync_path(to_u8(tmp))) return -1;
+                if (!os::fs::rename_replace(to_u8(tmp), to_u8(b), true)) return -1;
+            }
+        }
+        ++n;
         if (stop_after > 0 && n >= stop_after) return n;
     }
-    in.close();
-    stdfs::remove(marker, ec);
+    for (const auto& [op, rel] : ops)
+        if (op == 'M' && !sync_directory(root / rel)) return -1;
+    if (!sync_directory(root) || !stdfs::remove(marker, ec) || ec || !sync_directory(marker.parent_path())) return -1;
     return n;
 }
 
@@ -230,7 +288,8 @@ struct Volume::Impl {
     stdfs::path root, work, marker, journal_file;
     std::mutex mu;
     std::set<std::string> tomb;   // committed paths deleted since the last commit (journalled volumes)
-    bool journal = false, ro = false, ok = false;
+    bool journal = false, ro = false;
+    std::atomic<bool> ok{false};
     bool fold_case = false;   // read-only direct volumes (the RomFS folder): a path with other capitalisation than the file on disk still finds it (os::fs::resolve_case)
     std::shared_ptr<const ModOverlay> mods;   // read-only direct volumes: the mods over the folder (set before the volume is shared)
 
@@ -397,18 +456,26 @@ Volume::Volume(const std::string& root, bool journal, bool read_only, uint64_t c
     : p_(std::make_unique<Impl>()), capacity_(capacity), journal_(journal), read_only_(read_only) {
     Impl& s = *p_;
     s.root = u8(root);
-    s.journal = journal;
+    s.journal = journal && !read_only;
     s.ro = read_only;
     s.fold_case = read_only && !journal;
     std::error_code ec;
-    if (journal) {
+    // A read-only save is a view of committed files. It must never create,
+    // recover or remove the live writer's process-local workspace.
+    if (journal && read_only) {
+        RootLock lock(root);
+        if (!lock.held() || stdfs::exists(stdfs::path(s.root.string() + ".commit"), ec) || ec) return;
+        s.ok = stdfs::is_directory(s.root, ec);
+    } else if (journal) {
         stdfs::create_directories(s.root, ec);
-        recover(root);
+        if (ec || !recover(root)) return;
         s.marker = stdfs::path(s.root.string() + ".commit");
         s.work = stdfs::path(s.root.string() + ".work." + std::to_string(os::process::pid()));
         s.journal_file = stdfs::path(s.root.string() + ".journal." + std::to_string(os::process::pid()));
         stdfs::remove_all(s.work, ec);   // a second open in this process starts from the committed state
+        if (ec) return;
         stdfs::create_directories(s.work, ec);
+        if (ec) return;
         s.ok = stdfs::is_directory(s.root, ec) && stdfs::is_directory(s.work, ec);
     } else {
         s.ok = stdfs::is_directory(s.root, ec);
@@ -420,27 +487,33 @@ Volume::Volume(const std::string& root, bool journal, bool read_only, uint64_t c
 }
 
 Volume::~Volume() {
-    if (!p_ || !p_->journal) return;
+    if (!p_ || !p_->journal || !p_->ok) return;
     std::error_code ec;
     // A decided commit that was not finished keeps its work folder: the next open rolls it forward. Otherwise the uncommitted
     // changes are dropped, as they are when a save is unmounted on the console without Commit.
-    if (!stdfs::exists(p_->marker, ec)) stdfs::remove_all(p_->work, ec);
+    if (!stdfs::exists(p_->marker, ec) && !ec) stdfs::remove_all(p_->work, ec);
 }
 
 bool Volume::ok() const { return p_->ok; }
 
 void Volume::set_crash_point_for_tests(int point) { g_crash_point = point; }
 
-void Volume::recover(const std::string& root_s) {
+bool Volume::recover(const std::string& root_s) {
     const stdfs::path root = u8(root_s);
     RootLock lock(root_s);
+    if (!lock.held()) return false;
     std::error_code ec;
     const stdfs::path marker(root.string() + ".commit");
     if (stdfs::exists(marker, ec)) {
         const int n = apply_marker(marker);
+        if (n < 0) {
+            NXLOG_E("fs", "recovery of %s failed, retaining the journal and staged files", root_s.c_str());
+            return false;
+        }
         NXLOG_W("fs", "a commit of %s was interrupted after it was decided: finished now (%d changes)", root_s.c_str(), n);
     }
-    const stdfs::path dir = root.parent_path();
+    if (ec) return false;
+    const stdfs::path dir = root.parent_path().empty() ? stdfs::path(".") : root.parent_path();
     const std::string stem = root.filename().string();
     for (stdfs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = it->path().filename().string();
@@ -449,17 +522,20 @@ void Volume::recover(const std::string& root_s) {
         const bool is_work = tail.rfind(".work.", 0) == 0, is_journal = tail.rfind(".journal.", 0) == 0;
         if (!is_work && !is_journal) continue;
         const uint32_t pid = static_cast<uint32_t>(std::strtoul(tail.c_str() + (is_work ? 6 : 9), nullptr, 10));
-        if (!pid || pid == os::process::pid() || os::process::is_alive(pid)) continue;
+        if (tail.find_first_not_of("0123456789", is_work ? 6 : 9) != std::string::npos ||
+            !pid || pid == os::process::pid() || os::process::is_alive(pid)) continue;
         std::error_code e2;
         stdfs::remove_all(it->path(), e2);
         NXLOG_I("fs", "uncommitted %s of process %lu discarded (%s)", is_work ? "work folder" : "journal", static_cast<unsigned long>(pid), name.c_str());
     }
+    return !ec;
 }
 
 uint32_t Volume::create_file(const std::string& path, int64_t size) {
     if (read_only_) return rc::kReadOnlyFileSystem;
     if (size < 0) return rc::kOutOfRange;
     std::lock_guard<std::mutex> lk(p_->mu);
+    if (!p_->ok) return rc::kGenericFailure;
     if (path == "/") return rc::kPathAlreadyExists;
     if (p_->lookup(path).exists) return rc::kPathAlreadyExists;
     if (const uint32_t r = p_->ensure_parents(path)) return r;
@@ -475,6 +551,7 @@ uint32_t Volume::create_file(const std::string& path, int64_t size) {
 uint32_t Volume::delete_file(const std::string& path) {
     if (read_only_) return rc::kReadOnlyFileSystem;
     std::lock_guard<std::mutex> lk(p_->mu);
+    if (!p_->ok) return rc::kGenericFailure;
     const Impl::Found f = p_->lookup(path);
     if (!f.exists || f.is_dir) return rc::kPathNotFound;
     std::error_code ec;
@@ -486,6 +563,7 @@ uint32_t Volume::delete_file(const std::string& path) {
 uint32_t Volume::create_dir(const std::string& path) {
     if (read_only_) return rc::kReadOnlyFileSystem;
     std::lock_guard<std::mutex> lk(p_->mu);
+    if (!p_->ok) return rc::kGenericFailure;
     if (path == "/" || p_->lookup(path).exists) return rc::kPathAlreadyExists;
     if (const uint32_t r = p_->ensure_parents(path)) return r;
     std::error_code ec;
@@ -496,6 +574,7 @@ uint32_t Volume::create_dir(const std::string& path) {
 uint32_t Volume::delete_dir(const std::string& path) {
     if (read_only_) return rc::kReadOnlyFileSystem;
     std::lock_guard<std::mutex> lk(p_->mu);
+    if (!p_->ok) return rc::kGenericFailure;
     const Impl::Found f = p_->lookup(path);
     if (path == "/" || !f.exists || !f.is_dir) return rc::kPathNotFound;
     std::vector<DirItem> items;
@@ -510,6 +589,7 @@ uint32_t Volume::delete_dir(const std::string& path) {
 uint32_t Volume::delete_dir_recursive(const std::string& path) {
     if (read_only_) return rc::kReadOnlyFileSystem;
     std::lock_guard<std::mutex> lk(p_->mu);
+    if (!p_->ok) return rc::kGenericFailure;
     const Impl::Found f = p_->lookup(path);
     if (path == "/" || !f.exists || !f.is_dir) return rc::kPathNotFound;
     std::error_code ec;
@@ -526,6 +606,7 @@ uint32_t Volume::clean_dir_recursive(const std::string& path) {
     std::vector<DirItem> items;
     {
         std::lock_guard<std::mutex> lk(p_->mu);
+    if (!p_->ok) return rc::kGenericFailure;
         if (const uint32_t r = p_->list(path, &items)) return r;
     }
     for (const DirItem& it : items) {
@@ -539,6 +620,7 @@ uint32_t Volume::clean_dir_recursive(const std::string& path) {
 uint32_t Volume::rename_file(const std::string& from, const std::string& to) {
     if (read_only_) return rc::kReadOnlyFileSystem;
     std::lock_guard<std::mutex> lk(p_->mu);
+    if (!p_->ok) return rc::kGenericFailure;
     const Impl::Found a = p_->lookup(from);
     if (!a.exists || a.is_dir) return rc::kPathNotFound;
     if (from == to) return 0;
@@ -555,6 +637,7 @@ uint32_t Volume::rename_file(const std::string& from, const std::string& to) {
 uint32_t Volume::rename_dir(const std::string& from, const std::string& to) {
     if (read_only_) return rc::kReadOnlyFileSystem;
     std::lock_guard<std::mutex> lk(p_->mu);
+    if (!p_->ok) return rc::kGenericFailure;
     const Impl::Found a = p_->lookup(from);
     if (from == "/" || !a.exists || !a.is_dir) return rc::kPathNotFound;
     if (from == to) return 0;
@@ -579,6 +662,7 @@ uint32_t Volume::entry_type(const std::string& path, uint32_t* type) {
 
 uint32_t Volume::open_file(const std::string& path, uint32_t mode, std::shared_ptr<VFile>* out) {
     std::lock_guard<std::mutex> lk(p_->mu);
+    if (!p_->ok) return rc::kGenericFailure;
     const Impl::Found f = p_->lookup(path);
     if (!f.exists || f.is_dir) return rc::kPathNotFound;
     const bool write = (mode & (kModeWrite | kModeAppend)) != 0;
@@ -638,35 +722,53 @@ uint32_t Volume::commit() {
     std::lock_guard<std::mutex> lk(s.mu);
     RootLock lock(to_u8(s.root));
     std::error_code ec;
-    if (s.tomb.empty() && !stdfs::exists(s.work, ec)) return 0;
+    if (!s.ok || !lock.held() || stdfs::exists(s.marker, ec) || ec) return rc::kGenericFailure;
+    if (!stdfs::is_directory(s.work, ec) || ec) return rc::kGenericFailure;
 
     // Phase 1: flush the changed files, write the change list, make it the decided marker with one rename.
-    std::string body = "W " + to_u8(s.work) + "\nR " + to_u8(s.root) + "\n";
+    std::string body = "V 2\nW " + to_u8(s.work) + "\nR " + to_u8(s.root) + "\n";
     for (const std::string& t : s.tomb) body += "D " + rel_of(t) + "\n";
     int changes = static_cast<int>(s.tomb.size());
     std::vector<std::string> files, dirs;
     for (stdfs::recursive_directory_iterator it(s.work, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string rel = to_u8(stdfs::relative(it->path(), s.work, ec));
+        if (ec || rel.empty() || it->is_symlink(ec) || ec) return rc::kGenericFailure;
         std::string g = rel;
         std::replace(g.begin(), g.end(), '\\', '/');
         if (it->is_directory(ec)) {
             dirs.push_back(g);
         } else {
             files.push_back(g);
-            os::fs::sync_path(to_u8(it->path()));
+            if (ec || !os::fs::sync_path(to_u8(it->path()))) return rc::kGenericFailure;
         }
     }
+    if (ec) return rc::kGenericFailure;
+    for (const auto& dir : dirs)
+        if (!sync_directory(s.work / u8(dir))) return rc::kGenericFailure;
+    if (!sync_directory(s.work)) return rc::kGenericFailure;
     for (const std::string& d : dirs) body += "M " + d + "\n";
-    for (const std::string& f : files) body += "F " + f + "\n";
+    for (const std::string& f : files) {
+        const auto size = stdfs::file_size(s.work / u8(f), ec);
+        if (ec) return rc::kGenericFailure;
+        body += "S " + std::to_string(size) + "\nF " + f + "\n";
+    }
     changes += static_cast<int>(dirs.size() + files.size());
+    body += "E " + std::to_string(changes) + "\n";
     {
         std::ofstream j(s.journal_file, std::ios::binary | std::ios::trunc);
         j << body;
         j.flush();
+        j.close();
         if (!j) return rc::kGenericFailure;
     }
-    os::fs::sync_path(to_u8(s.journal_file));
-    if (!os::fs::rename_replace(to_u8(s.journal_file), to_u8(s.marker), true)) return rc::kGenericFailure;
+    if (!os::fs::sync_path(to_u8(s.journal_file))) return rc::kGenericFailure;
+    // After the decision no further mutations may race recovery. A failed
+    // rename may already have installed the marker before directory sync failed.
+    s.ok = false;
+    if (!os::fs::rename_replace(to_u8(s.journal_file), to_u8(s.marker), true)) {
+        if (!stdfs::exists(s.marker, ec) && !ec) s.ok = true;
+        return rc::kGenericFailure;
+    }
     if (g_crash_point == 1) return rc::kGenericFailure;
 
     const int applied = apply_marker(s.marker, g_crash_point == 2 ? 1 : 0);
@@ -674,7 +776,10 @@ uint32_t Volume::commit() {
     if (applied < 0) return rc::kGenericFailure;
     s.tomb.clear();
     stdfs::remove_all(s.work, ec);
+    if (ec) return rc::kGenericFailure;
     stdfs::create_directories(s.work, ec);
+    if (ec) return rc::kGenericFailure;
+    s.ok = true;
     NXLOG_D("fs", "commit %s: %d changes", to_u8(s.root).c_str(), changes);
     return 0;
 }

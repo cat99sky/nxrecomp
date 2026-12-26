@@ -192,10 +192,9 @@ bool rename_replace(std::string_view from, std::string_view to, bool durable) {
         const size_t slash = b.find_last_of('/');
         const std::string dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : b.substr(0, slash));
         const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (fd >= 0) {
-            ::fsync(fd);
-            ::close(fd);
-        }
+        if (fd < 0) return false;
+        const bool synced = ::fsync(fd) == 0;
+        if (::close(fd) != 0 || !synced) return false;
     }
     return true;
 }

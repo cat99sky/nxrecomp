@@ -10,6 +10,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/services_api.h"
+#include "../src/services/fs_volume.h"
 #include "svc_test_util.h"
 
 NXTEST_GROUP(svc_fs)
@@ -310,6 +311,132 @@ NXTEST(save_info_reader_lists_saves) {
     CHECK_EQ(size, static_cast<uint64_t>(4 << 20));
     r = rd.call(0, Args().buf_b(infos.data(), infos.size()));
     CHECK_EQ(r.get<int64_t>(0), 0);           // exhausted
+}
+
+NXTEST(save_read_only_open_does_not_own_the_writer_workspace) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(1, 5, 6);
+    REQUIRE(create_save(s, a, 4 << 20, 1 << 20).ok());
+    Session writer = s.sub(open_save(s, a));
+    REQUIRE(writer.valid());
+    REQUIRE(fs_call_path(writer, 0, "/committed", Args().u32(0).pad(4).i64(11)).ok());
+    REQUIRE(writer.call(10).ok());
+    REQUIRE(fs_call_path(writer, 0, "/pending", Args().u32(0).pad(4).i64(22)).ok());
+    {
+        Session reader = s.sub(open_save(s, a, 1, 53));
+        REQUIRE(reader.valid());
+        CHECK(fs_call_path(reader, 7, "/committed").ok());
+        CHECK_EQ(fs_call_path(reader, 7, "/pending").result, kPathNotFound);
+        CHECK(fs_call_path(writer, 7, "/pending").ok());
+        CHECK(fs_call_path(writer, 0, "/later", Args().u32(0).pad(4).i64(33)).ok());
+        CHECK_EQ(fs_call_path(reader, 7, "/later").result, kPathNotFound);
+        CHECK(!fs_call_path(reader, 1, "/committed").ok());
+    }
+    CHECK(writer.call(10).ok());
+    Session reader = s.sub(open_save(s, a, 1, 53));
+    REQUIRE(reader.valid());
+    CHECK(fs_call_path(reader, 7, "/pending").ok());
+    CHECK(fs_call_path(reader, 7, "/later").ok());
+}
+
+NXTEST(save_failed_writer_cannot_be_reopened_before_recovery) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(1, 5, 6);
+    REQUIRE(create_save(s, a, 4 << 20, 1 << 20).ok());
+    {
+        Session writer = s.sub(open_save(s, a));
+        REQUIRE(writer.valid());
+        REQUIRE(fs_call_path(writer, 0, "/slot", Args().u32(0).pad(4).i64(27)).ok());
+        nxrt::services::fs::Volume::set_crash_point_for_tests(1);
+        const bool committed = writer.call(10).ok();
+        nxrt::services::fs::Volume::set_crash_point_for_tests(0);
+        CHECK(!committed);
+        CHECK(!open_save(s, a).ok());
+        CHECK(!open_save(s, a, 1, 53).ok());
+    }
+    Session recovered = s.sub(open_save(s, a));
+    REQUIRE(recovered.valid());
+    CHECK(fs_call_path(recovered, 7, "/slot").ok());
+}
+
+NXTEST(save_metadata_create_and_extend_must_report_failed_publication) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(1, 5, 6);
+    const auto meta = f.save / "account" / "05000000000000000600000000000000.meta";
+    const auto tmp = stdfs::path(meta.string() + ".tmp");
+    REQUIRE(stdfs::create_directories(tmp));
+    Fixture::write(tmp / "keep", "busy");
+    CHECK(!create_save(s, a, 4 << 20, 1 << 20).ok());
+    CHECK_EQ(open_save(s, a).result, kTargetNotFound);
+    REQUIRE(stdfs::remove(tmp / "keep"));
+    REQUIRE(stdfs::remove(tmp));
+    REQUIRE(create_save(s, a, 4 << 20, 1 << 20).ok());
+    Session rd = s.sub(s.call(61, Args().u8(1)));
+    std::vector<uint8_t> info(0x60, 0);
+    REQUIRE(rd.call(0, Args().buf_b(info.data(), info.size())).ok());
+    uint64_t id;
+    std::memcpy(&id, info.data(), 8);
+    REQUIRE(id != 0);
+    REQUIRE(stdfs::create_directory(tmp));
+    CHECK(!s.call(32, Args().u64(1).u64(id).i64(8 << 20).i64(2 << 20)).ok());
+    std::string line;
+    std::getline(std::ifstream(meta), line);
+    CHECK(line == "size=4194304");
+    REQUIRE(stdfs::remove(tmp));
+    CHECK(s.call(32, Args().u64(1).u64(id).i64(8 << 20).i64(2 << 20)).ok());
+    std::getline(std::ifstream(meta), line);
+    CHECK(line == "size=8388608");
+}
+
+NXTEST(save_deletion_cannot_invalidate_live_or_decided_writes) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(1, 5, 6);
+    REQUIRE(create_save(s, a, 4 << 20, 1 << 20).ok());
+    Args args;
+    args.u8(1).pad(7).bytes(a.data(), a.size());
+    {
+        Session writer = s.sub(open_save(s, a));
+        REQUIRE(writer.valid());
+        REQUIRE(fs_call_path(writer, 0, "/slot", Args().u32(0).pad(4).i64(17)).ok());
+        CHECK(!s.call(28, args).ok());
+        nxrt::services::fs::Volume::set_crash_point_for_tests(1);
+        const bool committed = writer.call(10).ok();
+        nxrt::services::fs::Volume::set_crash_point_for_tests(0);
+        CHECK(!committed);
+    }
+    CHECK(!s.call(28, args).ok());
+    {
+        Session recovered = s.sub(open_save(s, a));
+        REQUIRE(recovered.valid());
+        CHECK(fs_call_path(recovered, 7, "/slot").ok());
+    }
+    CHECK(s.call(28, args).ok());
+}
+
+NXTEST(save_invalid_metadata_cannot_be_mounted_or_overwritten) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(1, 5, 6);
+    REQUIRE(create_save(s, a, 4 << 20, 1 << 20).ok());
+    Session rd = s.sub(s.call(61, Args().u8(1)));
+    std::vector<uint8_t> info(0x60, 0);
+    REQUIRE(rd.call(0, Args().buf_b(info.data(), info.size())).ok());
+    uint64_t id;
+    std::memcpy(&id, info.data(), 8);
+    REQUIRE(id != 0);
+    const auto meta = f.save / "account" / "05000000000000000600000000000000.meta";
+    const std::string tail = "\njournal=1234\nowner=1\nattr=" + std::string(128, '0') + "\n";
+    for (const auto& damaged : std::vector<std::string>{"size=4096\n", "size=9GB" + tail,
+             "size=9999999999999999999999" + tail, "size=13\nsize=14" + tail, "size=12" + tail.substr(0, 80)}) {
+        Fixture::write(meta, damaged);
+        CHECK(!open_save(s, a).ok());
+        CHECK(!s.call(32, Args().u64(1).u64(id).i64(8 << 20).i64(2 << 20)).ok());
+        CHECK_EQ(stdfs::file_size(meta), damaged.size());
+    }
 }
 
 NXTEST(save_delete_by_attribute) {
