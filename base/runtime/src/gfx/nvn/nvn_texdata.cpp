@@ -229,7 +229,7 @@ std::string bc7_cache_path(const Texture& t, uint64_t hash) {
 VkFormat cache_entry_format(const Texture& t) {
     if (!t.mem || cache_dir().empty()) return VK_FORMAT_UNDEFINED;
     const TexLayout L = compute_texture_layout(t.b);
-    if (!L.valid || !L.fmt || !L.fmt->astc || t.b.samples > 1 || t.storage_size < L.storage_size) return VK_FORMAT_UNDEFINED;
+    if (!L.valid || !L.fmt || !L.fmt->astc || t.b.samples > 1 || t.storage_size < L.data_size()) return VK_FORMAT_UNDEFINED;
     const std::vector<LevelGeom> geo = level_geometry(t.b, L);
     if (geo.size() != L.levels) return VK_FORMAT_UNDEFINED;
     const uint64_t key = cache_key_of(t, t.mem, L, geo, *L.fmt, bc7_quality());
@@ -258,7 +258,7 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     const TexLayout L = compute_texture_layout(t.b);
     if (!L.valid || !L.fmt) return fail("layout is invalid (format, size, target or layout)");
     if (t.b.samples > 1) return fail("multisample textures are not supported");
-    if (t.storage_size < L.storage_size) return fail("storage_size is smaller than the layout needs");
+    if (t.storage_size < L.data_size()) return fail("storage_size is smaller than the layout needs");
     const FormatInfo& fmt = *L.fmt;
 
     const std::vector<LevelGeom> geo = level_geometry(t.b, L);

@@ -65,6 +65,7 @@ struct TexGpu {
     bool uploaded = false;                              // the image holds the storage's content (or the black fallback)
     bool gpu_written = false;                           // rendered by the GPU since the CPU last wrote the storage
     std::atomic<uint64_t> gpu_levels{0};                // bit i means mip i has GPU-owned data
+    std::vector<uint64_t> layer_levels;                 // render-thread ownership for arrays; gpu_levels is their union
     std::map<std::array<uint32_t, 12>, VkImageView> views;
     int refs = 1;                                       // texture objects over the same storage share one image (render thread)
 };
@@ -758,28 +759,26 @@ void tex_ensure_current(Texture* t, Frame& f) {
     std::vector<Texture::Write> wrote;
     bool wrote_all = true, wrote_all_precise = true;
     uint64_t wrote_mark = 0;
-    texture_take_cpu_writes(t, wrote, &wrote_all, &wrote_all_precise, &wrote_mark);
     t->cpu_dirty.exchange(false);
+    texture_take_cpu_writes(t, wrote, &wrote_all, &wrote_all_precise, &wrote_mark);
     const uint64_t all_levels = g->levels >= 64 ? ~0ull : ((1ull << g->levels) - 1);
     uint64_t upload_levels = all_levels;
+    std::vector<uint64_t> upload_layers;
     // A clear, render pass or copy can initialise an image before its first CPU upload.
     if (g->gpu_levels) {
         // Only a write the CPU itself made (the page write watch, WriteTexels) may replace a level the GPU wrote. A flushed mapped
         // range is wider than what the game wrote and is not evidence about a level: the render targets of a pool the game flushes
         // would otherwise be replaced by the pool's stale bytes.
-        uint64_t cpu_levels = (wrote_all && wrote_all_precise) ? all_levels : 0;
-        for (const Texture::Write& w : wrote) {
-            if (!w.precise) continue;
-            const uint64_t m = levels_for_storage_range(t->b, w.lo, w.hi - w.lo);
-            cpu_levels |= (m == ~0ull) ? all_levels : m;
-        }
-        const uint64_t skip = g->gpu_levels & ~cpu_levels;
-        if (skip & all_levels) {
-            upload_levels = all_levels & ~skip;
-            static int logged = 0;
-            if (logged++ < 20)
-                NXLOG_I(kTag, "texture %u %ux%u L%u: the GPU copied level(s) 0x%llx, the storage only got the levels the CPU wrote: left as they are",
-                        t->id, t->b.width, t->b.height, g->levels, static_cast<unsigned long long>(skip & all_levels));
+        uint64_t single = 0;
+        if (g->layers > 1) upload_layers.resize(g->layers);
+        auto* masks = upload_layers.empty() ? &single : upload_layers.data();
+        if (wrote_all && wrote_all_precise) std::fill_n(masks, g->layers, all_levels);
+        else texture_written_levels(*t, wrote, masks, g->layers);
+        upload_levels = 0;
+        for (uint32_t layer = 0; layer < g->layers; ++layer) {
+            const uint64_t owned = g->layers == 1 ? g->gpu_levels.load() : g->layer_levels[layer];
+            masks[layer] = all_levels & (~owned | masks[layer]);
+            upload_levels |= masks[layer];
         }
     }
     if (upload_levels && g->gpu_written && t->mem && !g->qa_reflection_lut_backing.empty() &&
@@ -796,7 +795,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
         g->uploaded = true;
         return;
     }
-    if (g->gpu_written && (upload_levels & g->gpu_levels) == g->gpu_levels) {
+    if (g->gpu_written && upload_layers.empty() && (upload_levels & g->gpu_levels) == g->gpu_levels) {
         static int logged = 0;
         if (logged++ < 20) NXLOG_W(kTag, "texture %u: the GPU wrote it, the game flushed memory it overlaps: its storage replaces the image content", t->id);
     }
@@ -842,6 +841,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
         g->uploaded = true;
         g->gpu_written = false;
         g->gpu_levels = 0;
+        g->layer_levels.clear();
         texture_clear_cpu_writes(t, wrote_mark);
         return;
     }
@@ -864,14 +864,31 @@ void tex_ensure_current(Texture* t, Frame& f) {
         if (i < 64 && !(upload_levels & (1ull << i))) continue;   // a level the GPU wrote and the CPU did not: the storage is not its content
         const PreparedLevel& pl = prep.level[i];
         VkBufferImageCopy r = {};
-        r.bufferOffset = st.offset + pl.offset;
-        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, g->layers};
         r.imageExtent = {pl.width, pl.height, pl.depth};
-        regions.push_back(r);
+        // PreparedLevel packs slices contiguously. Emit one copy per contiguous
+        // run of dirty layers and leave GPU-owned neighbours untouched.
+        for (uint32_t first = 0; first < g->layers;) {
+            const uint64_t bit = uint64_t{1} << i;
+            if (!upload_layers.empty() && !(upload_layers[first] & bit)) { ++first; continue; }
+            uint32_t end = first + 1;
+            while (end < g->layers && (upload_layers.empty() || (upload_layers[end] & bit))) ++end;
+            r.bufferOffset = st.offset + pl.offset + (pl.size / g->layers) * first;
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, first, end - first};
+            regions.push_back(r);
+            first = end;
+        }
     }
     copy_regions_to_image(f, *g, st.buffer, regions);
     g->uploaded = true;
-    g->gpu_levels &= ~upload_levels;            // the copied levels now hold the storage's content
+    if (upload_layers.empty()) g->gpu_levels &= ~upload_levels;
+    else {
+        uint64_t remaining = 0;
+        for (uint32_t l = 0; l < g->layers; ++l) {
+            g->layer_levels[l] &= ~upload_layers[l];
+            remaining |= g->layer_levels[l];
+        }
+        g->gpu_levels = remaining;
+    }
     g->gpu_written = g->gpu_levels != 0;
     texture_clear_cpu_writes(t, wrote_mark);
     texprep::note_uploaded(t);
@@ -903,11 +920,22 @@ void tex_mark_gpu_written(Texture* t) {
     qa_track_tiny_gpu_write(t,g);
     g->gpu_written = true;
     g->gpu_levels = g->levels >= 64 ? ~0ull : ((1ull << g->levels) - 1);
+    if (g->layers > 1) g->layer_levels.assign(g->layers, g->gpu_levels.load());
 }
 
 void tex_mark_gpu_written(Texture* t, uint32_t level) {
+    tex_mark_gpu_written(t, level, 0, t ? t->layers : 0);
+}
+
+void tex_mark_gpu_written(Texture* t, uint32_t level, uint32_t first_layer, uint32_t layer_count) {
     TexGpu* g = tex_or_null(t);
-    if (!g) return;
+    if (!g || level >= g->levels || level >= 64) return;
+    if (g->type == VK_IMAGE_TYPE_3D) { first_layer = 0; layer_count = 1; }
+    if (first_layer >= g->layers || layer_count == 0 || layer_count > g->layers - first_layer) return;
+    if (g->layers > 1) {
+        g->layer_levels.resize(g->layers);
+        for (uint32_t l = first_layer; l < first_layer + layer_count; ++l) g->layer_levels[l] |= 1ull << level;
+    }
     g->gpu_written = true;
     if (level == 0) qa_track_tiny_gpu_write(t,g);
     if (level < 64) g->gpu_levels |= 1ull << level;
@@ -945,11 +973,14 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
     TexGpu* g = tex_or_null(t);
     if (!g) return VK_NULL_HANDLE;
     const bool is3d = g->type == VK_IMAGE_TYPE_3D;
-    const uint32_t total_layers = is3d ? g->base.depth : g->layers;   // 3D images: the slices are the layers of 2D views
     const uint32_t bl = req.base_level;
     if (bl >= g->levels) return bad_view(*t, "base level out of range");
-    const uint32_t nl = req.level_count ? req.level_count : g->levels - bl;
-    if (nl == 0 || bl + nl > g->levels) return bad_view(*t, "level range out of range");
+    // As in tex_attachment_view, a 2D slice view belongs to one mip of the
+    // volume. Its layer bounds are the depth of that mip (VUID 04970).
+    const bool slices = is3d && (req.type == VK_IMAGE_VIEW_TYPE_2D || req.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+    const uint32_t total_layers = slices ? level_extent(g->base, bl).depth : g->layers;
+    const uint32_t nl = req.level_count ? req.level_count : (slices ? 1 : g->levels - bl);
+    if (nl > g->levels - bl || (slices && nl != 1)) return bad_view(*t, "level range out of range");
     const uint32_t bly = req.base_layer;
     uint32_t nly = 1;
     switch (req.type) {
@@ -957,8 +988,9 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
             if (req.layer_count > 1 || bly >= total_layers) return bad_view(*t, "2D view of a layer out of range");
             break;
         case VK_IMAGE_VIEW_TYPE_2D_ARRAY:
+            if (bly >= total_layers) return bad_view(*t, "2D array base layer out of range");
             nly = req.layer_count ? req.layer_count : total_layers - bly;
-            if (nly == 0 || bly + nly > total_layers) return bad_view(*t, "2D array layer range out of range");
+            if (nly > total_layers - bly) return bad_view(*t, "2D array layer range out of range");
             break;
         case VK_IMAGE_VIEW_TYPE_CUBE:
             if (!g->cube || is3d || bly % 6 != 0 || bly + 6 > g->layers) return bad_view(*t, "cube needs a cube-compatible image of 6 layers");
@@ -1003,6 +1035,16 @@ VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint
 VkFormat tex_attachment_format(Texture* t, VkFormat view_format) {
     TexGpu* g = tex_or_null(t);
     return g ? attachment_format_of(*g, promoted_view_format(*g, view_format)) : VK_FORMAT_UNDEFINED;
+}
+
+bool tex_can_clear_attachment(Texture* t, VkFormat view_format) {
+    TexGpu* g = tex_or_null(t);
+    if (!g || g->type == VK_IMAGE_TYPE_1D) return false;
+    const auto usage = g->depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (!(g->usage & usage)) return false;
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(device().physical(), tex_attachment_format(t, view_format), &fp);
+    return fp.optimalTilingFeatures & (g->depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
 }
 
 bool tex_has_storage(Texture* t) {
@@ -1129,6 +1171,8 @@ void tex_destroy(TexGpu* g) {
     delete g;
 }
 
+#include "nvn_copy_store.inc"
+
 TexStats tex_stats() {
     TexStats s;
     s.images = g_live_images.load();
@@ -1142,6 +1186,7 @@ TexStats tex_stats() {
 // Frees every cached object this module made (samplers, dummy views and images). Render thread, device idle, no texture alive:
 // called by the tests before shutdown_for_test (the back end's teardown does not call it yet).
 void tex_shutdown() {
+    store_pipeline.destroy();
     texprep::release_staging();
     std::vector<TexGpu*> left;
     {

@@ -37,6 +37,7 @@ struct Counters {
     std::atomic<uint64_t> submits{0}, lists_replayed{0}, draws{0}, draws_skipped{0}, dispatches{0}, clears{0}, copies{0}, presents{0};
     std::atomic<uint64_t> passes{0}, pass_breaks{0}, pipelines_created{0}, pipeline_cache_hits{0}, descriptor_sets{0};
     std::atomic<uint64_t> textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
+    std::atomic<uint64_t> store_direct{0}, store_staged{0}, store_words{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0};
 };
 Counters& counters();
@@ -155,6 +156,13 @@ void tex_mark_gpu_written(Texture* t);
 // The same for one level (a copy or a clear of one level): an upload from the storage then leaves that level alone while it copies the
 // other levels the CPU wrote, which is what Unreal's streamer needs when it re-creates a texture with more levels (nvn_gpu_texture.cpp).
 void tex_mark_gpu_written(Texture* t, uint32_t level);
+void tex_mark_gpu_written(Texture* t, uint32_t level, uint32_t first_layer, uint32_t layer_count);
+struct StoreSource {
+    BufRef ref;
+    uint64_t address, bytes, row_stride, image_stride;
+};
+bool tex_store_copy(Texture* t, Frame& f, const VkImageSubresourceLayers& sub, VkOffset3D offset, VkExtent3D extent,
+                    const StoreSource* source = nullptr);
 VkImage tex_image(Texture* t);
 VkFormat tex_vk_format(Texture* t);
 VkImageAspectFlags tex_aspect(Texture* t);
@@ -168,6 +176,7 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req);
 VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint32_t layer_count, VkFormat view_format);
 // The format colour attachments of this texture are rendered through (integer 32-bit formats as their float alias).
 VkFormat tex_attachment_format(Texture* t, VkFormat view_format);
+bool tex_can_clear_attachment(Texture* t, VkFormat view_format);
 // The image can be bound as a storage image (created with NVN_TEXTURE_FLAGS_IMAGE).
 bool tex_has_storage(Texture* t);
 // The layout a texture is sampled in: SHADER_READ_ONLY_OPTIMAL, or DEPTH_STENCIL_READ_ONLY_OPTIMAL for depth and stencil formats (so

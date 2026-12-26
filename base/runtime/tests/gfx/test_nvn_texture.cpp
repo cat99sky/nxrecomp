@@ -501,7 +501,7 @@ NXTEST(initialize_getters_and_finalize) {
     build(a, bld, pool, NVN_TEXTURE_TARGET_2D, 64, 64, 1, 7, NVN_FORMAT_RGBA8);
     CHECK_EQ(a.bget_size(&bld), 23552u);
     CHECK_EQ(a.bget_align(&bld), 512u);
-    CHECK_EQ(a.bget_class(&bld), 0);
+    CHECK_EQ(a.bget_class(&bld), 0x1fe);
     CHECK_EQ(a.bget_zcull(&bld), 0u);
     NVNtextureSparseTileLayout sparse{};
     sparse.unknown0 = 9;
@@ -531,7 +531,7 @@ NXTEST(initialize_getters_and_finalize) {
     CHECK_EQ(static_cast<long long>(a.pool_offset(&tex)), 0ll);
     CHECK(a.pool_of(&tex) == &pool.guest);
     CHECK_EQ(a.address(&tex), Pool::kGpuBase);
-    CHECK_EQ(a.tclass(&tex), 0);
+    CHECK_EQ(a.tclass(&tex), 0x1fe);
     CHECK_EQ(a.zcull(&tex), 0u);
     NVNtextureSwizzle r = NVN_TEXTURE_SWIZZLE_ZERO, g = r, bl = r, al = r;
     a.swizzle(&tex, &r, &g, &bl, &al);
@@ -589,6 +589,73 @@ NXTEST(initialize_rejects_bad_builders) {
     build(a, bld, pool, NVN_TEXTURE_TARGET_2D, 0, 1, 1, 1, NVN_FORMAT_R8);                     // zero width: no layout
     CHECK_EQ(a.init(&tex, &bld), 0);
     CHECK(be::host_of<be::Texture>(&tex) == nullptr);
+}
+
+NXTEST(nvn1_storage_class_and_compression_padding) {
+    setup();
+    Api a;
+    const int c = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    for (int available : {0x10000, 0xc000, 0xbfff}) {
+        Pool pool(available);
+        NVNtextureBuilder b;
+        build(a, b, pool, NVN_TEXTURE_TARGET_2D_ARRAY, 64, 64, 3, 1, NVN_FORMAT_RGBA8, 0, c);
+        CHECK_EQ(a.bget_size(&b), 0x10000u);
+        CHECK_EQ(a.bget_align(&b), 0x10000u);
+        CHECK_EQ(a.bget_class(&b), 0x150);
+        NVNtexture tex{};
+        const auto ok = a.init(&tex, &b);
+        CHECK_EQ(ok, available >= 0xc000);
+        if (!ok) continue;
+        CHECK_EQ(a.tclass(&tex), a.bget_class(&b));
+        CHECK_EQ(a.storage_size(&tex), available);
+        NVNtextureView view{};
+        a.vdefaults(&view);
+        a.vlayers(&view, 2, 1);
+        CHECK_EQ(a.view_offset(&tex, &view), 0x8000);
+        CHECK_EQ(be::host_of<be::Texture>(&tex)->storage_size, 0xc000u);
+        a.finalize(&tex);
+    }
+    CHECK_EQ(be::texture_storage_class(mk(NVN_TEXTURE_TARGET_BUFFER, 16, 1, 1, 1, NVN_FORMAT_RGBA8, c)), 0x100);
+    CHECK_EQ(be::texture_storage_class(mk(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 1, NVN_FORMAT_RGBA8, c | NVN_TEXTURE_FLAGS_LINEAR)), 0x100);
+    CHECK_EQ(be::texture_storage_class(mk(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 1, NVN_FORMAT_RGBA_DXT5, c)), 0x1fe);
+    CHECK_EQ(be::texture_storage_class(mk(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 1, NVN_FORMAT_DEPTH16, c)), 0x124);
+    auto ms = mk(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 64, 64, 1, 1, NVN_FORMAT_RGBA8, c);
+    ms.samples = 4;
+    CHECK_EQ(be::texture_storage_class(ms), 0x152);
+    auto v = mk(NVN_TEXTURE_TARGET_3D, 64, 64, 8, 1, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT);
+    CHECK_EQ(be::compute_texture_layout(v).desc.gob_blocks_z, 8u);
+    v.depth = 9;
+    CHECK_EQ(be::compute_texture_layout(v).desc.gob_blocks_z, 1u);
+}
+
+NXTEST(registry_direct_and_split_mapping_reference_balance) {
+    std::vector<uint8_t> bytes(0x20000);
+    for (bool sparse : {false, true}) {
+        be::Ref<be::Texture> t(new be::Texture);
+        t->storage_size = bytes.size();
+        if (sparse) {
+            be::Ref<be::MemoryPool> phys(new be::MemoryPool);
+            phys->base = bytes.data();
+            phys->size = bytes.size();
+            t->vpool = be::Ref<be::MemoryPool>(new be::MemoryPool);
+            t->vpool->is_virtual = true;
+            t->vpool->size = bytes.size();
+            for (int i : {0, 1}) {
+                const uint64_t at = i * 0x10000u;
+                t->vpool->vmaps.push_back({at, 0x10000, be::Ref<be::MemoryPool>::share(phys.get()), static_cast<int64_t>(at)});
+            }
+            be::texture_registry_add_virtual(t.get());
+        } else {
+            t->mem = bytes.data();
+            be::texture_registry_add(t.get());
+        }
+        for (int i = 0; i < 1000; ++i) be::textures_cpu_wrote(bytes.data() + 0xffe0, 64, false);
+        be::textures_cpu_wrote(bytes.data() + 0xffe0, 64, true);
+        if (sparse) be::texture_registry_remove_virtual(t.get());
+        else be::texture_registry_remove(t.get());
+        CHECK_EQ(t->refs.load(), 1);
+        CHECK_EQ(t->writes.size(), sparse ? 2u : 1u);
+    }
 }
 
 NXTEST(builder_storage_queries_match_the_texture) {

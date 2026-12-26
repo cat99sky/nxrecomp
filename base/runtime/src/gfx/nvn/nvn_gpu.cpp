@@ -543,7 +543,21 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record) {
 uint64_t run_frame_sync(const std::function<void(Frame&)>& fn) {
     uint64_t serial = 0;
     run_on_render_thread([&] {
-        serial = submit_on_render_thread(fn);
+        serial = submit_on_render_thread([&](Frame& f) {
+            fn(f);
+            // Synchronous readback buffers are mapped immediately, then recycled.
+            // Make the transfer visible to the host and order the next transfer
+            // that reuses this allocation. Ordinary asynchronous frames skip this.
+            VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &barrier;
+            vkCmdPipelineBarrier2(f.cb, &dep);
+        });
         wait_serial_blocking(serial);
         retire();
     });
@@ -772,6 +786,9 @@ void register_counter_gauges() {
     reg("nvn.cnt.dispatches", &Counters::dispatches);
     reg("nvn.cnt.clears", &Counters::clears);
     reg("nvn.cnt.copies", &Counters::copies);
+    reg("nvn.cnt.store_direct", &Counters::store_direct);
+    reg("nvn.cnt.store_staged", &Counters::store_staged);
+    reg("nvn.cnt.store_words", &Counters::store_words);
     reg("nvn.cnt.submits", &Counters::submits);
     reg("nvn.cnt.descriptor_sets", &Counters::descriptor_sets);
 }

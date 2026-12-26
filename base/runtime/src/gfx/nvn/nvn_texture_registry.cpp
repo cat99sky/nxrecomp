@@ -10,6 +10,7 @@
 #include "nxrt/gauge.h"
 #include "nvn_debug.h"
 #include "nvn_texdata.h"
+#include "nvn_texture_layout.h"
 #include "nxrt/log.h"
 #include "nvn_format.h"
 #include "nvn_gpu.h"
@@ -56,24 +57,50 @@ void texture_registry_remove_virtual(Texture* t) {
     g_virtual.erase(std::remove(g_virtual.begin(), g_virtual.end(), t), g_virtual.end());
 }
 
+// Resolve the same byte ranges for compaction and upload. Each array face has
+// its own mip chain; a page can span the end of one and the start of the next.
+void texture_written_levels(const Texture& t, const std::vector<Texture::Write>& writes, uint64_t* masks, uint32_t layers) {
+    if (!layers || writes.empty()) return;
+    const auto L = compute_texture_layout(t.b);
+    const uint64_t stride = !L.valid ? 0 : L.block_linear ? L.layout.tiled_layer_stride : L.data_size() / layers;
+    for (const auto& w : writes) {
+        if (!w.precise) continue;
+        if (w.levels) {
+            if (w.layer < layers) masks[w.layer] |= w.levels;
+            continue;
+        }
+        if (!stride || L.layers != layers || L.levels > 64) {
+            std::fill_n(masks, layers, ~0ull);
+            return;
+        }
+        for (uint64_t layer = w.lo / stride; layer < layers && layer * stride < w.hi; ++layer) {
+            if (!L.block_linear) { masks[layer] |= 1; continue; }
+            const uint64_t base = layer * stride;
+            for (uint32_t i = 0; i < L.levels; ++i) {
+                const auto& lv = L.layout.levels[i];
+                const uint64_t start = base + lv.tiled_offset;
+                if (start < w.hi && start + lv.tiled_size > w.lo) masks[layer] |= uint64_t{1} << i;
+            }
+        }
+    }
+}
+
 void texture_note_cpu_write(Texture* t, uint64_t off, uint64_t len, bool precise) {
-    if (!t || !len) return;
+    // Broad flushes are already signalled by mark_texture_cpu_dirty. Only actual
+    // CPU writes may replace a GPU-owned mip, so only those need byte ranges.
+    if (!t || !len || !precise) return;
     if (off >= t->storage_size) { texture_note_cpu_write_all(t, precise); return; }
     if (len > t->storage_size - off) len = t->storage_size - off;
     std::lock_guard<std::mutex> lk(t->dirty_mu);
-    if (t->writes_all) {
-        if (t->writes_all_precise || !precise) return;      // covered already, by evidence at least as strong
-        t->writes_all = false;                              // keep the flushed whole storage, add this precise range
-        t->writes.push_back({0, t->storage_size, false, ++t->write_seq});
-    }
-    t->writes.push_back({off, off + len, precise, ++t->write_seq});
-    if (t->writes.size() > 128) {                           // many small writes: one whole-storage upload is cheaper
-        bool all_precise = true;
-        for (const Texture::Write& w : t->writes) all_precise = all_precise && w.precise;
+    t->writes.push_back({off, off + len, true, ++t->write_seq});
+    if (t->writes.size() > 128ull + (t->layers > 1 ? t->layers : 0)) {
+        // Use the same mip selection as tex_ensure_current. A burst of small
+        // writes must never grant permission to upload an untouched GPU mip.
+        std::vector<uint64_t> masks(t->layers);
+        texture_written_levels(*t, t->writes, masks.data(), t->layers);
         t->writes.clear();
-        t->writes_all = true;
-        t->writes_all_precise = all_precise;
-        t->writes_all_id = t->write_seq;
+        for (uint32_t layer = 0; layer < t->layers; ++layer)
+            if (masks[layer]) t->writes.push_back({0, 0, true, t->write_seq, masks[layer], layer});
     }
 }
 
@@ -116,7 +143,9 @@ void mark_dirty_list(std::vector<Ref<Texture>>& hit, uint64_t a, uint64_t b) {
     for (auto& t : hit) {
         tev(t.get(), "cpu_wrote", a, b - a);
         t->cpu_dirty.store(true);
-        texture_note_cpu_write_all(t.get(), true);
+        const uint64_t start = std::max(a, t->voffset);
+        const uint64_t end = std::min(b, t->voffset + t->storage_size);
+        if (end > start) texture_note_cpu_write(t.get(), start - t->voffset, end - start, true);
         gpu::mark_texture_cpu_dirty(t.get());
     }
 }
@@ -132,15 +161,8 @@ void virtual_textures_remapped(const MemoryPool* vpool, uint64_t voff, uint64_t 
     mark_dirty_list(hit, voff, voff + size);
 }
 
-namespace {
 // The mapped pieces of a sparse texture's range, in map order. The physical pools are kept alive by the references, so the copy or the hash can run
 // without the pool's lock (several textures of one virtual pool are prepared at the same time by the background workers).
-struct VSeg {
-    uint64_t at;                 // offset in the texture's storage
-    const uint8_t* ptr;
-    uint64_t len;
-    Ref<MemoryPool> keep;
-};
 bool virtual_segments(const Texture& t, std::vector<VSeg>& out) {
     MemoryPool* vp = t.vpool.get();
     if (!vp || !t.storage_size) return false;
@@ -155,8 +177,6 @@ bool virtual_segments(const Texture& t, std::vector<VSeg>& out) {
     }
     return true;
 }
-}  // namespace
-
 bool texture_gather_virtual(const Texture& t, std::vector<uint8_t>& out) {
     std::vector<VSeg> segs;
     if (!virtual_segments(t, segs)) return false;
@@ -197,7 +217,6 @@ void textures_cpu_wrote(const void* lo, uint64_t size, bool precise) {
             MemoryPool* vp = t->vpool.get();
             if (!vp) continue;
             const uint64_t t0 = t->voffset, t1 = t->voffset + t->storage_size;
-            bool any = false;
             std::lock_guard<std::mutex> vl(vp->vmu);
             for (const MemoryPool::VirtualMap& m : vp->vmaps) {
                 if (!m.phys || !m.phys->base) continue;
@@ -207,7 +226,6 @@ void textures_cpu_wrote(const void* lo, uint64_t size, bool precise) {
                 v0 = std::max(v0, t0);
                 v1 = std::min(v1, t1);
                 if (v0 >= v1) continue;
-                if (!any) { t->ref(); any = true; }
                 hit.push_back({Ref<Texture>::share(t), v0 - t0, v1 - v0});
             }
         }
@@ -219,7 +237,6 @@ void textures_cpu_wrote(const void* lo, uint64_t size, bool precise) {
             const uint64_t ts = it->first, te = ts + std::max<uint64_t>(t->storage_size, 1);
             if (te > a && ts < b) {
                 const uint64_t w0 = std::max(a, ts), w1 = std::min(b, te);
-                t->ref();
                 hit.push_back({Ref<Texture>::share(t), w0 - ts, w1 - w0});
             } else if (ts + (64ull << 20) < a) {
                 break;   // textures are far smaller than 64 MiB

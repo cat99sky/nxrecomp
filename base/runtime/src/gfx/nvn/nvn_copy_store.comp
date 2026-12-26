@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Inverse of tegra::tiled_address. One invocation owns one destination word,
+// including on sparse pages or subword updates. Never touch a hole or padding.
+#version 450
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Input { uint data[]; } src;
+layout(set=0,binding=1,std430) buffer Output { uint data[]; } dst;
+layout(push_constant) uniform Params {
+    uint at, words, dstBase, srcBase;
+    uint x0, rowBytes, y0, rows;
+    uint z0, slices, rowGobs, blockRows;
+    uint gy, gz, pitch, srcPitch, srcSlice;
+} p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.words) return;
+    uint a = p.at + i * 4;
+    uint x, y, z;
+    if (p.pitch > 0) {
+        x = a % p.pitch;
+        y = a / p.pitch;
+        z = 0;
+    } else {
+        uint gob = a >> 9;
+        uint col = gob / (p.gy*p.gz);
+        uint row = col / p.rowGobs;
+        x = (col % p.rowGobs) * 64 + ((a >> 8) & 1) * 32 + ((a >> 5) & 1) * 16 + (a & 15);
+        y = ((row % p.blockRows) * p.gy + gob % p.gy) * 8 + ((a >> 6) & 3) * 2 + ((a >> 4) & 1);
+        z = (row / p.blockRows) * p.gz + ((gob / p.gy) % p.gz);
+    }
+    if (z < p.z0 || z-p.z0 >= p.slices || y < p.y0 || y-p.y0 >= p.rows ||
+        x+4 <= p.x0 || x >= p.x0+p.rowBytes) return;
+    uint line = p.srcBase + (z-p.z0)*p.srcSlice + (y-p.y0)*p.srcPitch;
+    uint outIdx = p.dstBase+i;
+    if (x >= p.x0 && x+4 <= p.x0+p.rowBytes && ((line+x-p.x0) & 3) == 0) {
+        dst.data[outIdx] = src.data[(line+x-p.x0) >> 2];
+        return;
+    }
+    uint value = dst.data[outIdx];
+    for (uint b=0; b<4; ++b) {
+        uint dx = x+b-p.x0;
+        if (dx >= p.rowBytes) continue;
+        uint j = line+dx;
+        uint octet = (src.data[j>>2] >> (8*(j&3))) & 255;
+        value = (value & ~(255u << (8*b))) | (octet << (8*b));
+    }
+    dst.data[outIdx] = value;
+}

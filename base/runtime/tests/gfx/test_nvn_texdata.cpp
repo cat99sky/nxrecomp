@@ -315,11 +315,12 @@ NXTEST(sparse_texture_prepares_from_mapped_tiles) {
 NXTEST(untile_cube_and_cube_array) {
     no_cache();
     const TextureBuilderInfo cube = make_info(NVN_TEXTURE_TARGET_CUBEMAP, 64, 64, 0, 4, NVN_FORMAT_RGBA8);
-    const TextureBuilderInfo cube_array = make_info(NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, 40, 40, 2, 3, NVN_FORMAT_RGBA8);
-    for (const TextureBuilderInfo& info : {cube, cube_array}) {
+    const TextureBuilderInfo six = make_info(NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, 40, 40, 6, 3, NVN_FORMAT_RGBA8);
+    const TextureBuilderInfo twelve = make_info(NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, 40, 40, 12, 3, NVN_FORMAT_RGBA8);
+    for (const TextureBuilderInfo& info : {cube, six, twelve}) {
         Built bt;
         CHECK_MSG(begin_block_linear(bt, info), "layout");
-        CHECK_EQ(bt.L.layers, info.target == NVN_TEXTURE_TARGET_CUBEMAP ? 6u : 12u);
+        CHECK_EQ(bt.L.layers, info.target == NVN_TEXTURE_TARGET_CUBEMAP ? 6u : unsigned(info.depth));
         fill_random(bt.lin, 77);
         finish_block_linear(bt, info);
         PreparedTexture out;

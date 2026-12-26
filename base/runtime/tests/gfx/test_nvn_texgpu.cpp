@@ -23,6 +23,7 @@
 
 #include "nvn_settings.h"
 #include "nvn_core.h"
+#include "nvn_cmd.h"
 #include "nvn_enums.h"
 #include "nvn_format.h"
 #include "nvn_gpu.h"
@@ -215,6 +216,406 @@ void teardown(Rig& r) {
 
 }  // namespace
 
+// Port of the two-mip mapping sequence in nxnative dm/gfx/tests/t_sparse_copy.m.
+// Use real submitted NVN commands, imported physical pages and nonuniform data.
+NXTEST(sparse_copy_reaches_mapped_pages_in_order) {
+    Rig r;
+    REQUIRE(bring_up(r));
+    constexpr uint64_t page = 65536;
+    REQUIRE(mem::heap_create(16 * page) && mem::heap_commit(page, 12 * page));
+    {
+        Ref<be::MemoryPool> pool(new be::MemoryPool);
+        pool->gpu_base = mem::kHeapBase + page;
+        pool->base = reinterpret_cast<uint8_t*>(pool->gpu_base);
+        pool->size = 12 * page;
+        be::pool_register(pool.get());
+        std::memset(pool->base, 0x5a, pool->size);
+        Tex x;
+        REQUIRE(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 256, 256, 1, 2, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_SPARSE)));
+        auto* t = x.t.get();
+        t->mem = nullptr;
+        t->vpool = Ref<be::MemoryPool>(new be::MemoryPool);
+        t->vpool->is_virtual = true;
+        t->vpool->size = 6 * page;
+        t->voffset = page;
+        be::texture_registry_add_virtual(t);
+        REQUIRE(x.L.layout.levels[1].tiled_offset == 4 * page);
+        t->vpool->vmaps.push_back({5 * page, page, pool, 6 * page});
+        auto submit = [&](const Ref<be::CmdList>& list) {
+            gpu::run_frame_sync([&](Frame& f) {
+                gpu::replay_begin_submit(f);
+                gpu::replay_lists(f, {list});
+                gpu::replay_end_submit(f);
+            });
+            gpu::finish();
+        };
+        std::vector<uint8_t> source(page);
+        fill_random(source, 21);
+        std::memcpy(pool->base, source.data(), page);
+        be::P_CopyBufTex b{};
+        b.tex = t;
+        b.address = pool->gpu_base;
+        b.has_view = b.view.has_levels = true;
+        b.view.min_level = 1;
+        b.view.num_levels = 1;
+        Ref<be::CmdList> first(new be::CmdList);
+        first->emit(be::Op::CopyBufferToTexture, b);
+        submit(first);
+        CHECK_EQ(gpu::counters().store_direct.load(), 1u);
+        CHECK_EQ(gpu::counters().store_staged.load(), 0u);
+        std::copy(source.begin(), source.end(), x.lin.begin() + 4 * page);
+        tile_into_storage(x);
+        CHECK(std::memcmp(pool->base + 6 * page, x.mem.data() + 4 * page, page) == 0);
+        CHECK_EQ(pool->base[5 * page], 0x5a);
+        t->vpool->vmaps.push_back({page, 4 * page, pool, int64_t(page)});
+        be::virtual_textures_remapped(t->vpool.get(), page, 4 * page);
+        Tex src;
+        REQUIRE(make_tex(src, info(NVN_TEXTURE_TARGET_2D, 256, 256, 1, 1, NVN_FORMAT_RGBA8)));
+        fill_random(src.lin, 33);
+        tile_into_storage(src);
+        be::P_CopyTexTex c{};
+        c.src = src.t.get();
+        c.dst = t;
+        Ref<be::CmdList> second(new be::CmdList);
+        second->emit(be::Op::CopyTextureToTexture, c);
+        submit(second);
+        std::copy(src.lin.begin(), src.lin.end(), x.lin.begin());
+        tile_into_storage(x);
+        CHECK(std::memcmp(pool->base + page, x.mem.data(), 4 * page) == 0);
+        CHECK(std::memcmp(pool->base + 6 * page, x.mem.data() + 4 * page, page) == 0);
+        // Force a fresh upload of level 1 while retaining GPU level 0.
+        be::textures_cpu_wrote(pool->base + 6 * page, page, true);
+        gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(t, f); });
+        std::vector<uint8_t> got;
+        REQUIRE(read_back(*r.dev, t, x.L, got));
+        CHECK(first_diff(got, x.lin) < 0);
+        // A partial blit must not spill into an adjacent block or into a gap.
+        c.has_src_region = c.has_dst_region = true;
+        c.src_region = {0, 0, 0, 9, 7, 1};
+        c.dst_region = {18, 5, 0, 9, 7, 1};
+        Ref<be::CmdList> third(new be::CmdList);
+        third->emit(be::Op::CopyTextureToTexture, c);
+        const auto prior_words = gpu::counters().store_words.load();
+        submit(third);
+        const auto words = gpu::counters().store_words.load() - prior_words;
+        CHECK(words > 0 && words < page);
+        std::printf("    sparse 9x7 store: %llu words dispatched (whole mip: 65536)\n", (unsigned long long)words);
+        for (int y = 0; y < 7; ++y)
+            std::memcpy(x.lin.data() + ((y + 5) * 256 + 18) * 4, src.lin.data() + y * 256 * 4, 9 * 4);
+        tile_into_storage(x);
+        std::vector<uint8_t> gathered;
+        CHECK(be::texture_gather_virtual(*t, gathered));
+        CHECK(first_diff(gathered, x.mem) < 0);
+        CHECK_EQ(pool->base[5 * page], 0x5a);
+        be::texture_registry_remove_virtual(t);
+        be::pool_unregister(pool.get());
+    }
+    teardown(r);
+    mem::shutdown();
+}
+
+NXTEST(copy_store_block_compressed_volume_and_cube_face) {
+    Rig r;
+    REQUIRE(bring_up(r));
+    constexpr uint64_t page = 65536;
+    REQUIRE(mem::heap_create(24 * page) && mem::heap_commit(page, 20 * page));
+    {
+        Ref<be::MemoryPool> pool(new be::MemoryPool);
+        pool->gpu_base = mem::kHeapBase + page;
+        pool->base = reinterpret_cast<uint8_t*>(pool->gpu_base);
+        pool->size = 20 * page;
+        be::pool_register(pool.get());
+        for (const auto& b : {
+                info(NVN_TEXTURE_TARGET_2D, 384, 384, 1, 1, NVN_FORMAT_RGBA_DXT5_SRGB, NVN_TEXTURE_FLAGS_SPARSE),
+                info(NVN_TEXTURE_TARGET_2D, 384, 384, 1, 1, NVN_FORMAT_RGB_DXT1_SRGB, NVN_TEXTURE_FLAGS_SPARSE),
+                info(NVN_TEXTURE_TARGET_3D, 32, 32, 8, 1, NVN_FORMAT_RGBA8),
+                info(NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, 16, 16, 12, 1, NVN_FORMAT_RGBA8),
+                info(NVN_TEXTURE_TARGET_2D, 63, 27, 1, 1, NVN_FORMAT_R8)}) {
+            Tex x;
+            REQUIRE(make_tex(x, b));
+            auto* t = x.t.get();
+            t->mem = pool->base + 8 * page;
+            t->cpu_coherent = true;
+            REQUIRE(x.mem.size() <= 10 * page);
+            std::memset(t->mem, 0, x.mem.size());
+            const auto& lv = x.L.layout.levels[0];
+            const uint32_t face = x.L.layers > 1 ? 7 : 0;
+            std::vector<uint8_t> data(lv.linear_slice_size);
+            fill_random(data, 818);
+            be::P_CopyBufTex copy{};
+            copy.tex = t;
+            copy.address = pool->gpu_base;
+            copy.has_region = 1;
+            copy.region = {0, 0, int(face), b.width, b.height, int(lv.depth)};
+            if (b.format == NVN_FORMAT_R8) {
+                copy.region = {3, 2, 0, 13, 5, 1};
+                for (int y = 0; y < 5; ++y) std::memcpy(x.lin.data() + (y + 2) * b.width + 3, data.data() + y * 13, 13);
+            } else {
+                std::copy(data.begin(), data.end(), x.lin.begin() + face * lv.linear_slice_size);
+            }
+            tile_into_storage(x);
+            std::memcpy(pool->base, data.data(), data.size());
+            Ref<be::CmdList> list(new be::CmdList);
+            list->emit(be::Op::CopyBufferToTexture, copy);
+            gpu::run_frame_sync([&](Frame& f) {
+                gpu::replay_begin_submit(f);
+                gpu::replay_lists(f, {list});
+                gpu::replay_end_submit(f);
+            });
+            gpu::finish();
+            CHECK_MSG(std::memcmp(t->mem, x.mem.data(), x.mem.size()) == 0, t->fmt->name);
+            std::vector<uint8_t> got;
+            REQUIRE(read_back(*r.dev, t, x.L, got));
+            CHECK_MSG(first_diff(got, x.lin) < 0, t->fmt->name);
+        }
+        be::pool_unregister(pool.get());
+    }
+    teardown(r);
+    mem::shutdown();
+}
+
+NXTEST(clear_texture_preserves_region_view_and_mask) {
+    Rig r;
+    REQUIRE(bring_up(r));
+    constexpr uint64_t page = 65536;
+    REQUIRE(mem::heap_create(8 * page) && mem::heap_commit(page, 5 * page));
+    {
+        Ref<be::MemoryPool> pool(new be::MemoryPool);
+        pool->gpu_base = mem::kHeapBase + page;
+        pool->base = reinterpret_cast<uint8_t*>(pool->gpu_base);
+        pool->size = 5 * page;
+        be::pool_register(pool.get());
+        for (int target : {NVN_TEXTURE_TARGET_2D_ARRAY, NVN_TEXTURE_TARGET_3D, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY}) {
+            Tex x;
+            const bool volume = target == NVN_TEXTURE_TARGET_3D;
+            REQUIRE(make_tex(x, info(target, 16, 16, volume ? 8 : target == NVN_TEXTURE_TARGET_2D_ARRAY ? 5 : 12, 2, NVN_FORMAT_RGBA8)));
+            REQUIRE(x.mem.size() <= pool->size);
+            fill_random(x.lin, 558);
+            tile_into_storage(x);
+            auto* t = x.t.get();
+            t->mem = pool->base;
+            t->cpu_coherent = true;
+            std::memcpy(t->mem, x.mem.data(), x.mem.size());
+            const auto& lv = x.L.layout.levels[1];
+            be::P_ClearTexture p{};
+            p.tex = t;
+            p.has_view = p.view.has_levels = p.has_region = 1;
+            p.view.min_level = p.view.num_levels = 1;
+            p.view.has_layers = !volume;
+            p.view.min_layer = volume ? 0 : 1;
+            p.view.num_layers = volume ? 0 : 3;
+            p.region = {2, 1, 1, 5, 4, 2};
+            const float color[4] = {1, 0, 1, 0};
+            std::memcpy(p.value, color, sizeof color);
+            for (uint32_t mask : {5u, 15u, 0u, 15u}) {
+                p.mask = mask;
+                if (!mask) p.region = {0,0,0,8,8,1};
+                const auto& a = p.region;
+                Ref<be::CmdList> list(new be::CmdList);
+                list->emit(be::Op::ClearTexture, p);
+                gpu::run_frame_sync([&](Frame& f) {
+                    gpu::replay_begin_submit(f);
+                    gpu::replay_lists(f, {list});
+                    gpu::replay_end_submit(f);
+                });
+                gpu::finish();
+                for (int z=a.z; z<a.z+a.d; ++z) for (int y=a.y; y<a.y+a.h; ++y) for (int i=a.x; i<a.x+a.w; ++i) {
+                    const auto at = lv.linear_offset + ((z + p.view.min_layer) * 64 + y * 8 + i) * 4;
+                    for (unsigned ch=0; ch<4; ++ch) if (mask & (1u << ch)) x.lin[at+ch] = ch%2 ? 0 : 255;
+                }
+                tile_into_storage(x);
+                std::vector<uint8_t> got;
+                REQUIRE(read_back(*r.dev, t, x.L, got));
+                std::printf("    target=%d mask=%u image_diff=%ld backing_match=%d\n",target,mask,first_diff(got,x.lin),
+                            int(!std::memcmp(t->mem,x.mem.data(),x.mem.size())));
+                CHECK(first_diff(got, x.lin) < 0);
+                CHECK(!std::memcmp(t->mem,x.mem.data(),x.mem.size()));
+            }
+        }
+        be::pool_unregister(pool.get());
+    }
+    teardown(r);
+    mem::shutdown();
+}
+
+NXTEST(strided_copy_open_ended_array_view) {
+    Rig r;
+    REQUIRE(bring_up(r));
+    constexpr uint64_t page = 65536;
+    REQUIRE(mem::heap_create(8 * page) && mem::heap_commit(page, 5 * page));
+    {
+        Ref<be::MemoryPool> pool(new be::MemoryPool);
+        pool->gpu_base = mem::kHeapBase + page;
+        pool->base = reinterpret_cast<uint8_t*>(pool->gpu_base);
+        pool->size = 5 * page;
+        be::pool_register(pool.get());
+        Tex x, dst;
+        REQUIRE(make_tex(x, info(NVN_TEXTURE_TARGET_2D_ARRAY, 16, 16, 4, 1, NVN_FORMAT_RGBA8)));
+        REQUIRE(make_tex(dst, x.t->b));
+        x.t->mem = pool->base + page;
+        dst.t->mem = pool->base + 2 * page;
+        x.t->cpu_coherent = dst.t->cpu_coherent = true;
+        std::memset(pool->base,0,pool->size);
+        std::vector<uint8_t> bytes(3*1536);
+        fill_random(bytes,75);
+        std::memcpy(pool->base + 16,bytes.data(),bytes.size());
+        for (int z=0; z<3; ++z) for(int y=0; y<16; ++y) {
+            const auto* src = bytes.data()+z*1536+y*80;
+            std::memcpy(x.lin.data()+(z+1)*1024+y*64,src,64);
+            std::memcpy(dst.lin.data()+z*1024+y*64,src,64);
+        }
+        be::P_CopyBufTex b{};
+        b.tex = x.t.get();
+        b.has_view = b.view.has_layers = true;
+        b.view.min_layer = 1;
+        b.view.num_layers = 0; // open-ended, three remaining layers
+        b.address = pool->gpu_base + 16;
+        b.row_stride = 80;
+        b.image_stride = 1536; // deliberately not an integral number of rows
+        be::P_CopyTexTex c{};
+        c.src = b.tex;
+        c.dst = dst.t.get();
+        c.has_src_view = c.has_dst_view = 1;
+        c.src_view = c.dst_view = b.view;
+        c.dst_view.min_layer = 0;
+        c.dst_view.num_layers = 3;
+        Ref<be::CmdList> list(new be::CmdList);
+        list->emit(be::Op::CopyBufferToTexture, b);
+        list->emit(be::Op::CopyTextureToTexture, c);
+        b.address = pool->gpu_base + 3 * page;
+        list->emit(be::Op::CopyTextureToBuffer,b);
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::replay_begin_submit(f);
+            gpu::replay_lists(f, {list});
+            gpu::replay_end_submit(f);
+        });
+        gpu::finish();
+        CHECK_EQ(gpu::counters().store_direct.load(), 1u);
+        CHECK_EQ(gpu::counters().store_staged.load(), 1u);
+        for(auto* tex : {&x,&dst}) {
+            tile_into_storage(*tex);
+            std::vector<uint8_t> got;
+            REQUIRE(read_back(*r.dev,tex->t.get(),tex->L,got));
+            std::printf("    array copy diff %ld\n", first_diff(got,tex->lin));
+            CHECK(first_diff(got, tex->lin) < 0);
+            CHECK(!std::memcmp(tex->t->mem,tex->mem.data(),tex->mem.size()));
+        }
+        bool copied = true;
+        for(int z=0;z<3;++z) for(int y=0;y<16;++y) {
+            const int offset=z*1536+y*80;
+            copied &= !std::memcmp(pool->base+3*page+offset,bytes.data()+offset,64);
+            CHECK_EQ(pool->base[3*page+offset+64],0);
+        }
+        CHECK(copied);
+        be::pool_unregister(pool.get());
+    }
+    teardown(r);
+    mem::shutdown();
+}
+
+NXTEST(copy_store_alias_and_odd_stride) {
+    Rig r;
+    REQUIRE(bring_up(r));
+    constexpr uint64_t page = 65536;
+    REQUIRE(mem::heap_create(8 * page) && mem::heap_commit(page, 5 * page));
+    {
+        Ref<be::MemoryPool> pool(new be::MemoryPool);
+        pool->gpu_base = mem::kHeapBase + page;
+        pool->base = reinterpret_cast<uint8_t*>(pool->gpu_base);
+        pool->size = 5 * page;
+        be::pool_register(pool.get());
+        Tex x;
+        REQUIRE(make_tex(x,info(NVN_TEXTURE_TARGET_3D,64,32,4,1,NVN_FORMAT_R8)));
+        auto* t=x.t.get();
+        t->mem=pool->base+page;
+        t->cpu_coherent=true;
+        std::memset(pool->base,0,pool->size);
+        const auto submit = [&](const be::P_CopyBufTex& b) {
+            Ref<be::CmdList> list(new be::CmdList);
+            list->emit(be::Op::CopyBufferToTexture,b);
+            gpu::run_frame_sync([&](Frame& f) {
+                gpu::replay_begin_submit(f);
+                gpu::replay_lists(f,{list});
+                gpu::replay_end_submit(f);
+            });
+            gpu::finish();
+        };
+        // The linear source and the block-linear destination occupy the same
+        // storage. Reading it while swizzling would corrupt later workgroups.
+        fill_random(x.lin,318);
+        std::memcpy(t->mem,x.lin.data(),x.lin.size());
+        be::P_CopyBufTex b{};
+        b.tex=t;
+        b.address=pool->gpu_base+page;
+        submit(b);
+        CHECK_EQ(gpu::counters().store_direct.load(),0u);
+        CHECK_EQ(gpu::counters().store_staged.load(),1u);
+        tile_into_storage(x);
+        CHECK(!std::memcmp(t->mem,x.mem.data(),x.mem.size()));
+        // Three noncontiguous subword rows in two depth planes. The input
+        // starts inside an aligned descriptor. The padding must be ignored.
+        std::vector<uint8_t> input(192);
+        fill_random(input,99);
+        std::memcpy(pool->base+5,input.data(),input.size());
+        b.address=pool->gpu_base+5;
+        b.has_region=1;
+        b.region={7,11,1,13,3,2};
+        b.row_stride=17;
+        b.image_stride=77;
+        submit(b);
+        for(int z=0;z<2;++z) for(int y=0;y<3;++y)
+            std::memcpy(x.lin.data()+((z+1)*32+11+y)*64+7,input.data()+z*77+y*17,13);
+        tile_into_storage(x);
+        CHECK_EQ(gpu::counters().store_direct.load(),1u);
+        CHECK_EQ(gpu::counters().store_staged.load(),1u);
+        std::vector<uint8_t> got;
+        REQUIRE(read_back(*r.dev,t,x.L,got));
+        CHECK(first_diff(got,x.lin)<0);
+        CHECK(!std::memcmp(t->mem,x.mem.data(),x.mem.size()));
+        be::pool_unregister(pool.get());
+    }
+    teardown(r);
+    mem::shutdown();
+}
+
+NXTEST(array_face_ownership_survives_bursts) {
+    Rig r;
+    REQUIRE(bring_up(r));
+    for (const int target : {NVN_TEXTURE_TARGET_2D_ARRAY, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY}) {
+        Tex x;
+        REQUIRE(make_tex(x, info(target, 16, 16, 12, 2, NVN_FORMAT_RGBA8)));
+        Texture* t = x.t.get();
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkClearColorValue c{};
+            c.float32[0] = 1.f;
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 0, 12};
+            vkCmdClearColorImage(f.cb, gpu::tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &c, 1, &range);
+            gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            gpu::tex_mark_gpu_written(t);
+            gpu::tex_ensure_current(t, f);
+        });
+        std::vector<uint8_t> got;
+        REQUIRE(read_back(*r.dev, t, x.L, got));
+        auto expected = got;
+        for (int face : {0, 11, 3}) {
+            const int level = face == 11 ? 1 : 0;
+            const auto& lv = x.L.layout.levels[level];
+            const auto off = lv.linear_offset + face * lv.linear_slice_size;
+            std::fill_n(x.lin.begin() + off, lv.linear_slice_size, uint8_t(99 + face));
+            std::copy_n(x.lin.begin() + off, lv.linear_slice_size, expected.begin() + off);
+            tile_into_storage(x);
+            const uint64_t at = face * x.L.layout.tiled_layer_stride + lv.tiled_offset;
+            for (int n = 0; n < (face ? 1025 : 1); ++n) be::texture_note_cpu_write(t, at, lv.tiled_size, true);
+            gpu::mark_texture_cpu_dirty(t);
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(t, f); });
+            REQUIRE(read_back(*r.dev, t, x.L, got));
+            CHECK(first_diff(got, expected) < 0);
+        }
+    }
+    teardown(r);
+}
+
 NXTEST(pool_gpu_write_visible_through_heap_alias) {
     Rig r;
     if (!bring_up(r)) { CHECK(false); return; }
@@ -400,6 +801,24 @@ NXTEST(views_cube_array_3d) {
             CHECK(gpu::tex_attachment_view(tv, 1, 0, 3, VK_FORMAT_UNDEFINED) == VK_NULL_HANDLE);
             q.type = VK_IMAGE_VIEW_TYPE_2D;
             CHECK(gpu::tex_sampled_view(tv, q) != VK_NULL_HANDLE);
+            q.level_count = 2;
+            CHECK(gpu::tex_sampled_view(tv, q) == VK_NULL_HANDLE);
+            q.level_count = 0;
+            q.base_level = 1;
+            q.base_layer = 1;
+            CHECK(gpu::tex_sampled_view(tv, q) != VK_NULL_HANDLE);
+            q.base_layer = 2;
+            CHECK(gpu::tex_sampled_view(tv, q) == VK_NULL_HANDLE);
+            q.type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            q.base_layer = 0;
+            CHECK(gpu::tex_sampled_view(tv, q) != VK_NULL_HANDLE);
+            q.layer_count = 3;
+            CHECK(gpu::tex_sampled_view(tv, q) == VK_NULL_HANDLE);
+            q.base_level = 0;
+            q.layer_count = 0;
+            CHECK(gpu::tex_sampled_view(tv, q) != VK_NULL_HANDLE);
+            q.level_count = 2;
+            CHECK(gpu::tex_sampled_view(tv, q) == VK_NULL_HANDLE);
         });
     }
     teardown(r);
@@ -683,6 +1102,42 @@ NXTEST(cpu_dirty_and_gpu_written) {
         CHECK(first_diff(got, gpu_content) < 0);
         std::printf("    uploads: first %llu, after CPU write %llu, after GPU write %llu\n", static_cast<unsigned long long>(u0),
                     static_cast<unsigned long long>(u1), static_cast<unsigned long long>(u2));
+    }
+    teardown(r);
+}
+
+NXTEST(flush_bursts_preserve_untouched_gpu_mips) {
+    Rig r;
+    REQUIRE(bring_up(r));
+    for (bool precise : {false, true}) for (int n : {0, 2, 128, 129, 1025}) {
+        Tex x;
+        REQUIRE(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 16, 16, 1, 2, NVN_FORMAT_RGBA8)));
+        Texture* t = x.t.get();
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkClearColorValue c{};
+            c.float32[0] = 1.f;
+            const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 0, 1};
+            vkCmdClearColorImage(f.cb, gpu::tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &c, 1, &range);
+            gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            gpu::tex_mark_gpu_written(t);
+            gpu::tex_ensure_current(t, f);
+        });
+        std::vector<uint8_t> got;
+        REQUIRE(read_back(*r.dev, t, x.L, got));
+        const size_t mip1 = x.L.layout.levels[1].linear_offset;
+        REQUIRE(got[0] == 255 && got[mip1] == 255);
+        x.lin[0] = 99;
+        tile_into_storage(x);
+        if (n) be::texture_note_cpu_write(t, 0, 4, true);
+        else be::texture_note_cpu_write_all(t, false);
+        for (int i = 1; i < n; ++i)
+            be::texture_note_cpu_write(t, precise ? 0 : 512, precise ? 4 : 64, precise);
+        gpu::mark_texture_cpu_dirty(t);
+        gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(t, f); });
+        REQUIRE(read_back(*r.dev, t, x.L, got));
+        CHECK_EQ(got[0], n ? 99 : 255);
+        CHECK_EQ(got[mip1], 255);
     }
     teardown(r);
 }

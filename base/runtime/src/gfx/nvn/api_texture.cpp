@@ -225,7 +225,13 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
     if (!L.valid) return 0;
     MemoryPool* pool = be::host_of<MemoryPool>(info.pool);
     if (!pool) return 0;
-    if (!pool->is_virtual && (info.offset < 0 || static_cast<uint64_t>(info.offset) + L.storage_size > pool->size)) return 0;
+    uint64_t allocation = L.storage_size;
+    if (!pool->is_virtual) {
+        if (info.offset < 0 || static_cast<uint64_t>(info.offset) > pool->size) return 0;
+        const uint64_t available = pool->size - static_cast<uint64_t>(info.offset);
+        if (available < L.data_size()) return 0;
+        if (available < allocation) allocation = L.data_size();
+    }
 
     Texture* t = new Texture();
     t->b = info;
@@ -235,7 +241,8 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
         t->vpool = be::Ref<MemoryPool>::share(pool);
         t->voffset = static_cast<uint64_t>(std::max<ptrdiff_t>(0, info.offset));
     }
-    t->storage_size = L.storage_size;
+    t->storage_size = L.data_size();
+    t->allocation_size = allocation;
     t->block_linear = L.block_linear;
     t->block_height_gobs = L.block_linear ? L.layout.levels[0].gob_blocks_y : 0;
     t->is_display = (info.flags & NVN_TEXTURE_FLAGS_DISPLAY) != 0;
@@ -285,8 +292,8 @@ size_t nvnTextureGetZCullStorageSize(const NVNtexture* texture) {
 }
 
 NVNstorageClass nvnTextureGetStorageClass(const NVNtexture* texture) {
-    (void)texture;
-    return 0;   // the storage class only matters for compressed or sparse textures, not modelled here
+    const auto* t = tex_of(texture);
+    return t ? be::texture_storage_class(t->b) : 0;
 }
 
 ptrdiff_t nvnTextureGetViewOffset(const NVNtexture* texture, const NVNtextureView* view) {
@@ -312,8 +319,8 @@ ptrdiff_t nvnTextureGetViewOffset(const NVNtexture* texture, const NVNtextureVie
             static int logged = 0;
             if (logged++ < 8)
                 NXLOG_I("nvn", "GetViewOffset level==levels (%u): returning the texture end %llu",
-                        L.levels, (unsigned long long)L.storage_size);
-            return static_cast<ptrdiff_t>(L.storage_size);
+                        L.levels, (unsigned long long)L.data_size());
+            return static_cast<ptrdiff_t>(L.data_size());
         }
         return 0;
     }
@@ -488,10 +495,10 @@ int nvnTextureGetStorageSize(const NVNtexture* texture) {
     if (t) {
         static int logged = 0;
         if (logged++ < 12)
-            NXLOG_I("nvn", "TextureGetStorageSize -> %llu (levels %u, %ux%u)", (unsigned long long)t->storage_size,
+            NXLOG_I("nvn", "TextureGetStorageSize -> %llu (levels %u, %ux%u)", (unsigned long long)t->allocation_size,
                     t->b.levels, t->b.width, t->b.height);
     }
-    return t ? static_cast<int>(t->storage_size) : 0;
+    return t ? static_cast<int>(t->allocation_size) : 0;
 }
 
 // Same host object, or the same storage (address and size) with the same description and channel mapping. Layout libraries
@@ -542,8 +549,7 @@ size_t nvnTextureBuilderGetStorageAlignment(const NVNtextureBuilder* builder) {
 }
 
 NVNstorageClass nvnTextureBuilderGetStorageClass(const NVNtextureBuilder* builder) {
-    (void)builder;
-    return 0;
+    return builder ? be::texture_storage_class(decode(builder)) : 0;
 }
 
 void nvnTextureBuilderGetSparseTileLayout(const NVNtextureBuilder* builder, NVNtextureSparseTileLayout* layout) {

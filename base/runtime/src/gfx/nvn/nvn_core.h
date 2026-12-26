@@ -143,7 +143,8 @@ struct Texture : Obj {
     uint8_t* mem = nullptr;                 // storage in the game's memory (null: no storage, e.g. a render target the game never reads)
     Ref<MemoryPool> vpool;                  // a sparse texture: the virtual pool it lives in (mem is null; the texels are in the mapped tiles)
     uint64_t voffset = 0;                   // ... and its offset there
-    uint64_t storage_size = 0;
+    uint64_t storage_size = 0;      // CPU-visible span without compression padding
+    uint64_t allocation_size = 0;   // value reported to the guest, including available page padding
     uint32_t block_height_gobs = 0;         // level-0 block height in GOBs (block-linear layouts)
     bool block_linear = true;               // false: pitch-linear (NVN_TEXTURE_FLAGS_LINEAR)
     bool is_display = false;                // window texture
@@ -160,6 +161,8 @@ struct Texture : Obj {
                                // false: a flushed mapped range, which the game may give wider than what it wrote: it refreshes the
                                // levels the GPU did not write and leaves the GPU's levels alone.
         uint64_t id = 0;       // the write's sequence number: an upload clears only the writes it took
+        uint64_t levels = 0;   // nonzero for a compacted set of precise mip writes
+        uint32_t layer = 0;    // array layer or cube face when levels != 0
     };
     mutable std::mutex dirty_mu;
     std::vector<Write> writes;
@@ -212,6 +215,7 @@ void textures_cpu_wrote(const void* lo, uint64_t size, bool precise = true);   /
 // The same, with the offsets inside the texture's storage, for the upload to narrow which levels it copies (nvn_gpu_texture.cpp).
 void texture_note_cpu_write(Texture* t, uint64_t off, uint64_t len, bool precise = true);
 void texture_note_cpu_write_all(Texture* t, bool precise = true);   // the whole storage: a flush, a remap, a write through the NVN API
+void texture_written_levels(const Texture& t, const std::vector<Texture::Write>& writes, uint64_t* masks, uint32_t layers);
 // Takes a snapshot of the written ranges (and clears them when `clear`), for tex_ensure_current (render thread). `mark` is the sequence
 // number of the snapshot: texture_clear_cpu_writes(mark) drops only the writes the upload used, not one that arrived meanwhile.
 void texture_take_cpu_writes(Texture* t, std::vector<Texture::Write>& out, bool* all, bool* all_precise, uint64_t* mark);
@@ -222,6 +226,13 @@ void tx_mark(const char* what, const Texture* t);
 // Sparse textures: registered by the virtual pool they live in. A remap of tiles (nvnMemoryPoolMapVirtual) or a write to the physical
 // memory behind a tile marks the textures over it CPU-written; texture_gather_virtual builds the bytes of the storage out of the mapped
 // tiles (unmapped tiles are zeros).
+struct VSeg {
+    uint64_t at;
+    const uint8_t* ptr;
+    uint64_t len;
+    Ref<MemoryPool> keep;
+};
+bool virtual_segments(const Texture& t, std::vector<VSeg>& out);
 void texture_registry_add_virtual(Texture* t);
 void texture_registry_remove_virtual(Texture* t);
 // Hash of the bytes texture_gather_virtual would copy (mapped tiles and their positions), without copying them. False for a texture that is not sparse.

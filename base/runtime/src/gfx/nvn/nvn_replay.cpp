@@ -399,9 +399,9 @@ bool ensure_pass(bool depth_ro = false) {
         if (!t || !tex_gpu(t)) continue;
         const bool fresh = tex_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED;
         tex_transition(t, *F, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        tex_mark_gpu_written(t, P.color[i].level);
         VkImageView v = tex_attachment_view(t, P.color[i].level, P.color[i].layer, P.color[i].layers, P.color[i].view_format);
         if (!v) continue;
+        tex_mark_gpu_written(t, P.color[i].level, P.color[i].layer, std::max(1u, P.color[i].layers));
         colors[i].imageView = v;
         colors[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         colors[i].loadOp = fresh ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -1914,39 +1914,114 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
     counters().clears.fetch_add(1, std::memory_order_relaxed);
 }
 
-struct SubRes { uint32_t level = 0, layer = 0, layers = 1; };
-SubRes sub_of(const TextureViewInfo& v, bool has_view) {
-    SubRes s;
-    if (has_view) {
-        if (v.has_levels) s.level = static_cast<uint32_t>(v.min_level);
-        if (v.has_layers) { s.layer = static_cast<uint32_t>(v.min_layer); s.layers = 1; }
-    }
-    return s;
+// NVN's Z coordinate selects slices of a volume or layers relative to the
+// view. Keep one interpretation across clears and both copy directions.
+struct CopyArea {
+    VkImageSubresourceLayers sub{};
+    VkOffset3D offset{};
+    VkExtent3D extent{};
+    uint32_t slices = 0;
+    bool volume = false;
+};
+
+bool copy_area(const Target& target, const P_CopyRegion& region, bool given, CopyArea& a) {
+    auto* t = target.tex;
+    if (target.level >= tex_levels(t)) return false;
+    const auto e = tex_extent(t, target.level);
+    a.volume = t->b.target == NVN_TEXTURE_TARGET_3D;
+    const uint32_t total = a.volume ? e.depth : tex_layers(t);
+    if (target.layer >= total || target.layers > total - target.layer) return false;
+    if (given && (region.x < 0 || region.y < 0 || region.z < 0 || region.w <= 0 || region.h <= 0 || region.d < 0))
+        return false;
+    const uint32_t x = given ? region.x : 0, y = given ? region.y : 0, z = given ? region.z : 0;
+    const uint32_t w = given ? region.w : e.width, h = given ? region.h : e.height;
+    a.slices = given ? uint32_t(std::max(1, region.d)) : target.layers;
+    if (x >= e.width || w > e.width - x || y >= e.height || h > e.height - y ||
+        z >= target.layers || a.slices > target.layers - z) return false;
+    const uint32_t first = target.layer + z;
+    a.sub = {tex_aspect(t), target.level, a.volume ? 0u : first, a.volume ? 1u : a.slices};
+    a.offset = {int32_t(x), int32_t(y), a.volume ? int32_t(first) : 0};
+    a.extent = {w, h, a.volume ? a.slices : 1u};
+    return true;
 }
 
 void do_clear_texture(const P_ClearTexture& p) {
     Texture* t = p.tex;
-    if (!t || !tex_gpu(t)) return;
+    const uint32_t mask = p.mask & 15;
+    if (!t || !mask || !tex_gpu(t)) return;
+    const Target target = make_target(t, p.view, p.has_view);
+    CopyArea a;
+    if (!copy_area(target, p.region, p.has_region, a)) {
+        note_unsupported("ClearTexture outside its view");
+        return;
+    }
+    const auto e = tex_extent(t, target.level);
+    const bool depth = tex_is_depth(t);
+    const bool masked = !depth && mask != 15;
+    const bool whole = e.width == a.extent.width && e.height == a.extent.height && e.depth == a.extent.depth;
+    const VkFormat fmt = tex_attachment_format(t, target.view_format);
+    const bool transfer = whole && !masked && fmt == tex_vk_format(t) && t->fmt && t->fmt->block_w == 1 && t->fmt->block_h == 1;
+    if (!transfer && !tex_can_clear_attachment(t, target.view_format)) {
+        note_unsupported("ClearTexture cannot attach this format");
+        return;
+    }
     end_pass();
-    SubRes s = sub_of(p.view, p.has_view);
     tex_ensure_current(t, *F);
-    tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    tex_mark_gpu_written(t, s.level);
-    if (p.has_region) {
-        const VkExtent3D e = tex_extent(t, s.level);
-        if (p.region.x != 0 || p.region.y != 0 || (p.region.w && static_cast<uint32_t>(p.region.w) < e.width) || (p.region.h && static_cast<uint32_t>(p.region.h) < e.height))
-            note_unsupported("ClearTexture of a sub-region (the whole level is cleared)");
-    }
-    VkImageSubresourceRange rng = {tex_aspect(t), s.level, 1, s.layer, p.has_view && p.view.has_layers ? static_cast<uint32_t>(std::max(1, p.view.num_layers)) : tex_layers(t)};
-    if (tex_is_depth(t)) {
-        VkClearDepthStencilValue v = {};
-        std::memcpy(&v.depth, &p.value[0], 4);
-        vkCmdClearDepthStencilImage(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rng);
+    VkClearValue v{};
+    if (depth) {
+        std::memcpy(&v.depthStencil.depth, p.value, 4);
+        v.depthStencil.stencil = p.value[1];
+    } else std::memcpy(v.color.uint32, p.value, 16);
+    const VkImageSubresourceRange rng{a.sub.aspectMask, target.level, 1, a.sub.baseArrayLayer, a.sub.layerCount};
+    if (transfer) {
+        tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        if (depth) vkCmdClearDepthStencilImage(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v.depthStencil, 1, &rng);
+        else vkCmdClearColorImage(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v.color, 1, &rng);
     } else {
-        VkClearColorValue v = {};
-        std::memcpy(v.uint32, p.value, 16);
-        vkCmdClearColorImage(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rng);
+        // As in nxnative clear_tex, use the requested view and rectangle. A
+        // masked draw writes a single layer; loadOp CLEAR can do all at once.
+        if (masked && !g_mask_ready) { g_mask_ok = g_mask.init(device()); g_mask_ready = true; }
+        if (masked && !g_mask_ok) { note_unsupported("ClearTexture mask pipeline unavailable"); return; }
+        const uint32_t step = masked ? 1u : a.slices;
+        const uint32_t first = a.volume ? uint32_t(a.offset.z) : a.sub.baseArrayLayer;
+        const auto layout = depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        tex_transition(t, *F, layout);
+        for (uint32_t i = 0; i < a.slices; i += step) {
+            VkRenderingAttachmentInfo at{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            at.imageView = tex_attachment_view(t, target.level, first + i, step, target.view_format);
+            if (!at.imageView) return;
+            at.imageLayout = layout;
+            at.loadOp = masked ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+            at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            at.clearValue = v;
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{a.offset.x, a.offset.y}, {a.extent.width, a.extent.height}};
+            ri.layerCount = step;
+            if (depth) {
+                if (a.sub.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &at;
+                if (a.sub.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &at;
+            } else {
+                ri.colorAttachmentCount = 1;
+                ri.pColorAttachments = &at;
+            }
+            vkCmdBeginRendering(F->cb, &ri);
+            const bool ok = !masked || g_mask.record(F->cb, fmt, 1, 0, mask, p.kind, p.value, ri.renderArea, std::max(1, t->b.samples));
+            vkCmdEndRendering(F->cb);
+            if (!ok) { note_unsupported("ClearTexture mask pipeline failed"); return; }
+        }
+        if (masked) {
+            g_bound_pipeline = VK_NULL_HANDLE;
+            g_dirty = kAllDirty;
+            g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+            g_restart_valid = false;
+        }
     }
+    tex_mark_gpu_written(t, target.level, rng.baseArrayLayer, rng.layerCount);
+    if (!depth && tex_store_copy(t, *F, a.sub, a.offset, a.extent)) {
+        g_bound_pipeline = VK_NULL_HANDLE;
+        g_dirty = kAllDirty;
+    }
+    memory_barrier(F->cb);
     counters().clears.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1965,44 +2040,83 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     }
     if (!t || !tex_gpu(t)) return;
     end_pass();
-    SubRes s = sub_of(p.view, p.has_view);
-    const VkExtent3D ext = tex_extent(t, s.level);
-    P_CopyRegion r = p.has_region ? p.region : P_CopyRegion{0, 0, 0, static_cast<int32_t>(ext.width), static_cast<int32_t>(ext.height), static_cast<int32_t>(ext.depth)};
-    const FormatInfo* fi = t->fmt;
-    const uint32_t bw = fi ? fi->block_w : 1, bh = fi ? fi->block_h : 1, bpb = fi ? fi->bytes : 4;
-    uint32_t rw = static_cast<uint32_t>(r.w), rh = static_cast<uint32_t>(r.h), rd = std::max<int32_t>(1, r.d);
-    VkBufferImageCopy c = {};
-    const uint64_t row_blocks = (rw + bw - 1) / bw;
-    const uint64_t row_bytes = row_blocks * bpb;
-    const uint64_t stride = p.row_stride > 0 ? static_cast<uint64_t>(p.row_stride) : row_bytes;
-    c.bufferRowLength = static_cast<uint32_t>(stride / bpb * bw);
-    c.bufferImageHeight = p.image_stride > 0 ? static_cast<uint32_t>(static_cast<uint64_t>(p.image_stride) / stride * bh) : 0;
-    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, s.level, s.layer, 1};
-    if (tex_is_depth(t)) c.imageSubresource.aspectMask = tex_aspect(t) & VK_IMAGE_ASPECT_DEPTH_BIT;
-    c.imageOffset = {r.x, r.y, r.z};
-    c.imageExtent = {rw, rh, rd};
-    if (t->b.target != NVN_TEXTURE_TARGET_3D) {
-        c.imageSubresource.baseArrayLayer += static_cast<uint32_t>(std::max(0, r.z));
-        c.imageSubresource.layerCount = p.has_region ? rd :
-            (p.has_view && p.view.has_layers ? static_cast<uint32_t>(std::max(1, p.view.num_layers)) : tex_layers(t) - s.layer);
-        c.imageOffset.z = 0;
-        c.imageExtent.depth = 1;
+    const Target target = make_target(t, p.view, p.has_view);
+    CopyArea a;
+    if (!copy_area(target, p.region, p.has_region, a) || !t->fmt || p.row_stride < 0 || p.image_stride < 0) {
+        note_unsupported("buffer/texture copy outside its view");
+        return;
     }
-    const uint64_t slice_bytes = p.image_stride > 0 ? static_cast<uint64_t>(p.image_stride) : stride * ((rh + bh - 1) / bh);
-    const uint32_t slices = t->b.target == NVN_TEXTURE_TARGET_3D ? rd : c.imageSubresource.layerCount;
-    BufRef br = resolve_buffer(p.address, slice_bytes * slices);
+    const uint32_t bw = t->fmt->block_w, bh = t->fmt->block_h, bpb = t->fmt->bytes;
+    if (!bw || !bh || !bpb || t->b.samples > 1) return;
+    const auto level = tex_extent(t, target.level);
+    if (a.offset.x % bw || a.offset.y % bh ||
+        (a.extent.width % bw && a.offset.x + a.extent.width != level.width) ||
+        (a.extent.height % bh && a.offset.y + a.extent.height != level.height)) {
+        note_unsupported("buffer/texture copy not aligned to blocks");
+        return;
+    }
+    const uint64_t row_bytes = uint64_t((a.extent.width + bw - 1) / bw) * bpb;
+    const uint64_t rows = (a.extent.height + bh - 1) / bh;
+    const uint64_t stride = p.row_stride ? uint64_t(p.row_stride) : row_bytes;
+    if (stride < row_bytes || stride > INT32_MAX || stride % bpb || stride / bpb > UINT32_MAX / bw) {
+        note_unsupported("buffer/texture copy invalid row pitch");
+        return;
+    }
+    const uint64_t img = p.image_stride ? uint64_t(p.image_stride) : stride * rows;
+    // The source need not have padding after the last row of the last image.
+    const uint64_t tail = (rows - 1) * stride + row_bytes;
+    if (a.slices > 1 && (img < tail || img > (UINT64_MAX - tail) / (a.slices - 1))) {
+        note_unsupported("buffer/texture copy invalid image pitch");
+        return;
+    }
+    const uint64_t bytes = (a.slices - 1) * img + tail;
+    const BufRef br = resolve_buffer(p.address, bytes);
+    if (!br.ok || br.offset % bpb) {
+        note_unsupported("buffer/texture copy unresolved or misaligned pool range");
+        return;
+    }
+    VkBufferImageCopy c{};
     c.bufferOffset = br.offset;
+    c.bufferRowLength = uint32_t(stride / bpb * bw);
+    c.imageSubresource = a.sub;
+    if (tex_is_depth(t)) c.imageSubresource.aspectMask = tex_aspect(t) & VK_IMAGE_ASPECT_DEPTH_BIT;
+    c.imageOffset = a.offset;
+    c.imageExtent = a.extent;
+    // NVN SetCopyImageStride is in bytes. Vulkan's bufferImageHeight is in
+    // rows, so use one region per slice if it cannot express the byte pitch.
+    std::vector<VkBufferImageCopy> split;
+    if (a.slices > 1) {
+        if (img % stride == 0 && img / stride <= UINT32_MAX / bh) {
+            c.bufferImageHeight = uint32_t(img / stride * bh);
+        } else {
+            if (img % bpb) { note_unsupported("buffer/texture slice offset not aligned to blocks"); return; }
+            split.resize(a.slices, c);
+            for (uint32_t i = 0; i < a.slices; ++i) {
+                auto& slice = split[i];
+                slice.bufferOffset += i * img;
+                slice.imageSubresource.layerCount = slice.imageExtent.depth = 1;
+                if (a.volume) slice.imageOffset.z += i;
+                else slice.imageSubresource.baseArrayLayer += i;
+            }
+        }
+    }
+    const auto* regions = split.empty() ? &c : split.data();
+    const uint32_t count = split.empty() ? 1u : a.slices;
+    tex_ensure_current(t, *F);
     if (to_texture) {
-        tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         tev(t, "copy_buffer_to_texture", p.address, p.has_view ? 1 : 0);
-        tex_mark_gpu_written(t, s.level);
-        vkCmdCopyBufferToImage(F->cb, br.buffer, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        tex_mark_gpu_written(t, target.level, a.sub.baseArrayLayer, a.sub.layerCount);
+        vkCmdCopyBufferToImage(F->cb, br.buffer, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions);
+        const StoreSource source{br, p.address, bytes, stride, img};
+        if (tex_store_copy(t, *F, c.imageSubresource, c.imageOffset, c.imageExtent, &source)) {
+            g_bound_pipeline = VK_NULL_HANDLE;
+            g_dirty = kAllDirty;
+        }
     } else {
-        tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, br.buffer, 1, &c);
-        gpu_wrote(p.address, slice_bytes * slices, kWriteImageCopy);
+        vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, br.buffer, count, regions);
+        gpu_wrote(p.address, bytes, kWriteImageCopy);
     }
     memory_barrier(F->cb);
     counters().copies.fetch_add(1, std::memory_order_relaxed);
@@ -2012,50 +2126,43 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
     Texture *s = p.src, *d = p.dst;
     if (!s || !d || !tex_gpu(s) || !tex_gpu(d)) return;
     end_pass();
-    const SubRes ss = sub_of(p.src_view, p.has_src_view), ds = sub_of(p.dst_view, p.has_dst_view);
-    const VkExtent3D se = tex_extent(s, ss.level), de = tex_extent(d, ds.level);
-    P_CopyRegion sr = p.has_src_region ? p.src_region : P_CopyRegion{0, 0, 0, static_cast<int32_t>(se.width), static_cast<int32_t>(se.height), static_cast<int32_t>(se.depth)};
-    P_CopyRegion dr = p.has_dst_region ? p.dst_region : P_CopyRegion{0, 0, 0, static_cast<int32_t>(de.width), static_cast<int32_t>(de.height), static_cast<int32_t>(de.depth)};
+    CopyArea src, dst;
+    if (!copy_area(make_target(s, p.src_view, p.has_src_view), p.src_region, p.has_src_region, src) ||
+        !copy_area(make_target(d, p.dst_view, p.has_dst_view), p.dst_region, p.has_dst_region, dst)) {
+        note_unsupported("texture copy outside its view");
+        return;
+    }
+    const bool exact = src.extent.width == dst.extent.width && src.extent.height == dst.extent.height &&
+                       src.slices == dst.slices && tex_vk_format(s) == tex_vk_format(d);
+    if (!exact && src.sub.layerCount != dst.sub.layerCount) {
+        note_unsupported("texture blit with unequal array layer counts");
+        return;
+    }
     tex_ensure_current(s, *F);
     if (s != d) tex_ensure_current(d, *F);
     const bool same = s == d;
-    tex_transition(s, *F, same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    if (!same) tex_transition(d, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const auto sl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    const auto dl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    tex_transition(s, *F, sl);
+    if (!same) tex_transition(d, *F, dl);
     tev(d, "copy_texture_to_texture", reinterpret_cast<uint64_t>(s), 0);
-    tex_mark_gpu_written(d, ds.level);
-    const VkImageLayout sl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    const VkImageLayout dl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    const VkImageAspectFlags sa = tex_aspect(s), da = tex_aspect(d);
-    // NVN uses region Z for both volume slices and array layers. Vulkan represents them separately.
-    const bool src_volume = s->b.target == NVN_TEXTURE_TARGET_3D;
-    const bool dst_volume = d->b.target == NVN_TEXTURE_TARGET_3D;
-    const uint32_t src_layers = src_volume ? 1u : static_cast<uint32_t>(std::max(1, sr.d));
-    const uint32_t dst_layers = dst_volume ? 1u : static_cast<uint32_t>(std::max(1, dr.d));
-    const VkImageSubresourceLayers src_sub{sa, ss.level, ss.layer + (src_volume ? 0u : static_cast<uint32_t>(sr.z)), src_layers};
-    const VkImageSubresourceLayers dst_sub{da, ds.level, ds.layer + (dst_volume ? 0u : static_cast<uint32_t>(dr.z)), dst_layers};
-    const int32_t src_z = src_volume ? sr.z : 0, dst_z = dst_volume ? dr.z : 0;
-    tev(d, "copy_src_layer_level", src_sub.baseArrayLayer, src_sub.mipLevel);
-    tev(d, "copy_dst_layer_level", dst_sub.baseArrayLayer, dst_sub.mipLevel);
-    const bool same_size = sr.w == dr.w && sr.h == dr.h && sr.d == dr.d;
-    const bool same_fmt = tex_vk_format(s) == tex_vk_format(d);
-    if (same_size && same_fmt) {
-        VkImageCopy c = {};
-        c.srcSubresource = src_sub;
-        c.dstSubresource = dst_sub;
-        c.srcOffset = {sr.x, sr.y, src_z};
-        c.dstOffset = {dr.x, dr.y, dst_z};
-        c.extent = {static_cast<uint32_t>(sr.w), static_cast<uint32_t>(sr.h),
-                    static_cast<uint32_t>(src_volume || dst_volume ? std::max(1, sr.d) : 1)};
+    tex_mark_gpu_written(d, dst.sub.mipLevel, dst.sub.baseArrayLayer, dst.sub.layerCount);
+    tev(d, "copy_src_layer_level", src.sub.baseArrayLayer, src.sub.mipLevel);
+    tev(d, "copy_dst_layer_level", dst.sub.baseArrayLayer, dst.sub.mipLevel);
+    if (exact) {
+        VkImageCopy c{src.sub, src.offset, dst.sub, dst.offset, src.extent};
+        c.extent.depth = src.volume || dst.volume ? src.slices : 1;
         vkCmdCopyImage(F->cb, tex_image(s), sl, tex_image(d), dl, 1, &c);
     } else {
-        VkImageBlit b = {};
-        b.srcSubresource = src_sub;
-        b.dstSubresource = dst_sub;
-        b.srcOffsets[0] = {sr.x, sr.y, src_z};
-        b.srcOffsets[1] = {sr.x + sr.w, sr.y + sr.h, src_z + (src_volume ? std::max(1, sr.d) : 1)};
-        b.dstOffsets[0] = {dr.x, dr.y, dst_z};
-        b.dstOffsets[1] = {dr.x + dr.w, dr.y + dr.h, dst_z + (dst_volume ? std::max(1, dr.d) : 1)};
+        auto end_of = [](const CopyArea& r) -> VkOffset3D {
+            return {r.offset.x + int32_t(r.extent.width), r.offset.y + int32_t(r.extent.height), r.offset.z + int32_t(r.extent.depth)};
+        };
+        VkImageBlit b{src.sub, {src.offset, end_of(src)}, dst.sub, {dst.offset, end_of(dst)}};
         vkCmdBlitImage(F->cb, tex_image(s), sl, tex_image(d), dl, 1, &b, (p.flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+    }
+    if (tex_store_copy(d, *F, dst.sub, dst.offset, dst.extent)) {
+        g_bound_pipeline = VK_NULL_HANDLE;
+        g_dirty = kAllDirty;
     }
     memory_barrier(F->cb);
     counters().copies.fetch_add(1, std::memory_order_relaxed);

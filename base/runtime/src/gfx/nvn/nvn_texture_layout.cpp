@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Texture storage layout (family texture). Rules, from the builder:
 //   * dimensions per target: 1D has height 1; arrays and cube arrays take their layer count from the depth field (cube = 6
-//     faces, cube array = 6 * depth); 3D has depth slices and one layer; 2D, rectangle and multisample have depth 1.
+//     faces, cube array = depth in faces); 3D has depth slices and one layer; 2D, rectangle and multisample have depth 1.
 //   * levels = min(builder levels, floor(log2(largest dimension)) + 1), at least 1; multisample textures have one level.
 //   * block-linear: tegra::compute_layout with GOB block height from the packaged layout (byte 0 as a log2, as smo-recomp
 //     nvn_gl.c texb_layout / tex_layout does, only when it is 0..4) or else the console's rule for the level-0 block rows
 //     (console_block_height: 1.5 times the rows, thresholds 16/32/64/128; the layout of the game's own TXTR data).
-//     3D textures use block height 1 GOB and block depth 16 GOBs (the rule that matches the game's 3D textures, see
-//     SURVEY section 3).
+//     Automatic 3D layouts use a power-of-two depth capped at 16 GOBs.
 //   * storage = layer stride * layers * samples. The layer stride is the untrimmed size of a layer: tegra trims the last
 //     level of a 3D texture, but the game's buffers are the untrimmed size (47 of 47 3D textures checked, SURVEY section 3).
-//   * alignment = 512 * level-0 block height in GOBs, at least 0x200 (Wonder's TILING.md; 0x200 is the minimum).
+//   * alignment = 512 bytes for normal block-linear storage, 64 KiB for sparse and hardware-compressible kinds.
 //   * texel buffer (NVN_TEXTURE_TARGET_BUFFER): width elements of the format in one row, never tiled, one level; storage = width * bytes.
 //   * pitch-linear (NVN_TEXTURE_FLAGS_LINEAR): one level, pitch = builder stride, or the row size rounded up to 32 when the
-//     stride is 0; storage = pitch * rows * depth * layers * samples; alignment 0x1000.
+//     stride is 0; storage = pitch * rows * depth * layers * samples; alignment 32 (128 for a linear render target).
 // The rules are cross-checked in tests/gfx/test_nvn_texture.cpp against an independent GOB formula, tegra::compute_layout,
 // and the survey's GPU buffer sizes. smo-recomp runtime/gfx/nvn_gl.c and tex_decode.h (GPL-3.0) were read for the packaged
 // layout byte; Wonder docs/nvn/TILING.md (MIT) and runtime/src/nvn/nvn_texture_layout.cpp for the level and alignment rules.
@@ -31,8 +30,30 @@ namespace {
 uint64_t div_up(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
 uint64_t align_up(uint64_t a, uint64_t b) { return div_up(a, b) * b; }
 
+// NVN1 rules adapted from seedds/nxnative 1897afa1bd5baba63e245ee06938b3d4dd9d1f7b,
+// dm/gfx/nvn/nvn_tex.c (compressible_of, nvn_tex_storage_class, nvn_tex_layout,
+// nvn_tex_data_size) and hle_nvn.c (pool tail handling). See LICENSE.nxnative.
+bool is_depth_stencil(int f) { return f >= NVN_FORMAT_STENCIL8 && f <= NVN_FORMAT_DEPTH32F_STENCIL8; }
+
+bool compressible(const TextureBuilderInfo& b, const FormatInfo* fmt) {
+    if (!(b.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) || !fmt || !fmt->bytes ||
+        (b.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) || b.target == NVN_TEXTURE_TARGET_BUFFER)
+        return false;
+    return is_depth_stencil(b.format) ||
+           (fmt->block_w == 1 && fmt->block_h == 1 && (fmt->bytes == 4 || fmt->bytes == 8 || fmt->bytes == 16));
+}
 
 }  // namespace
+
+int texture_storage_class(const TextureBuilderInfo& b) {
+    if (b.target == NVN_TEXTURE_TARGET_BUFFER || (b.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)))
+        return 0x100;
+    const auto* fmt = format_info(b.format);
+    if (!compressible(b, fmt)) return 0x1fe;
+    const int ms = b.samples >= 8 ? 3 : b.samples >= 4 ? 2 : b.samples >= 2 ? 1 : 0;
+    if (is_depth_stencil(b.format)) return 0x120 + (b.format - NVN_FORMAT_STENCIL8) * 4 + ms;
+    return 0x140 + (fmt->bytes & 0x1f) * 4 + ms;
+}
 
 // Block height in GOBs of a 2D/array texture's level 0 when the game gives no packaged layout. The game copies TXTR data that was tiled
 // for the console, so the rule has to be the console's (tegra_swizzle block_height_mip0, the rule retrotool tiles with): 1.5 times the
@@ -46,7 +67,10 @@ uint32_t console_block_height(uint32_t block_rows) {
 
 
 uint64_t levels_for_storage_range(const TextureBuilderInfo& b, uint64_t off, uint64_t len) {
-    const TexLayout L = compute_texture_layout(b);
+    return levels_for_storage_range(compute_texture_layout(b), off, len);
+}
+
+uint64_t levels_for_storage_range(const TexLayout& L, uint64_t off, uint64_t len) {
     if (!L.valid || !L.block_linear || L.levels == 0 || L.levels > 64) return ~0ull;   // no per-level layout: the caller copies every level
     const uint64_t end = off + len;
     uint64_t mask = 0;
@@ -197,7 +221,8 @@ TexLayout compute_texture_layout(const TextureBuilderInfo& b) {
         ds.gob_blocks_z = static_cast<uint32_t>(tile[2]);
     } else if (is3d) {
         ds.gob_blocks_y = 1;
-        ds.gob_blocks_z = 16;
+        const uint64_t z = d + uint64_t(d) / 2;
+        ds.gob_blocks_z = z >= 16 ? 16 : z >= 8 ? 8 : z >= 4 ? 4 : z >= 2 ? 2 : 1;
     } else {
         uint32_t gy = console_block_height(static_cast<uint32_t>(blocks_y));
         // A sparse 2D texture is cut into 64 KiB tiles: a level that reaches a whole tile takes the tile's GOB width
@@ -229,6 +254,13 @@ TexLayout compute_texture_layout(const TextureBuilderInfo& b) {
     if (b.flags & NVN_TEXTURE_FLAGS_SPARSE) {   // whole 64 KiB tiles
         out.storage_size = align_up(out.storage_size, 0x10000);
         out.alignment = std::max<uint64_t>(out.alignment, 0x10000);
+    }
+    // Only round the entire allocation. Layer addresses and CPU-visible bytes
+    // (including the reflection LUT fingerprints) must exclude trailing padding.
+    if (compressible(b, out.fmt)) {
+        out.alignment = 0x10000;
+        out.tail_padding = align_up(out.storage_size, out.alignment) - out.storage_size;
+        out.storage_size += out.tail_padding;
     }
     out.valid = true;
     return out;

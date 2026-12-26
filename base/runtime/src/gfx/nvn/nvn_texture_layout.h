@@ -18,6 +18,8 @@ struct TexLayout {
     bool block_linear = true;    // false: pitch-linear (NVN_TEXTURE_FLAGS_LINEAR)
     uint64_t pitch = 0;          // pitch-linear only: bytes per row
     uint64_t storage_size = 0;   // bytes of the texture's storage: all levels, layers and samples
+    uint64_t tail_padding = 0;   // final compression page, never part of the last mip
+    uint64_t data_size() const { return storage_size - tail_padding; }
     uint64_t alignment = 0;      // storage alignment the layout implies
     const FormatInfo* fmt = nullptr;
     bool valid = false;          // false: unknown format, bad size, a target without a layout (buffer), or a bad layout
@@ -30,6 +32,7 @@ bool sparse_tile_shape(int nvn_target, const FormatInfo* fmt, int out[3]);
 
 // The layout of the texture the builder describes. Never fails on a zero-filled builder: it returns valid = false.
 TexLayout compute_texture_layout(const TextureBuilderInfo& b);
+int texture_storage_class(const TextureBuilderInfo& b);
 
 // Level-0 block height in GOBs of a block-linear 2D texture with that many block rows, when the game gives no packaged layout.
 uint32_t console_block_height(uint32_t block_rows);
@@ -38,5 +41,6 @@ uint32_t console_block_height(uint32_t block_rows);
 // mapped per level, more than 64 levels, or an invalid builder). A caller narrowing an upload of a texture the GPU also wrote
 // (nvn_gpu_texture.cpp tex_ensure_current) copies only the written levels.
 uint64_t levels_for_storage_range(const TextureBuilderInfo& b, uint64_t off, uint64_t len);
+uint64_t levels_for_storage_range(const TexLayout& L, uint64_t off, uint64_t len);
 
 }  // namespace nxrt::nvn::be
