@@ -151,6 +151,22 @@ struct Texture : Obj {
     uint32_t levels = 1, layers = 1;        // levels clamped to the size; layers = array size / cube faces * count
     uint32_t id = 0;
     std::atomic<bool> cpu_dirty{true};      // the CPU may have written the storage since the last upload
+    // Which bytes of the storage the CPU wrote since the last upload (textures_cpu_wrote). A texture the GPU also wrote (a copied mip level)
+    // is uploaded only where the CPU wrote it, so the copy is not replaced by the storage's stale bytes (nvn_gpu_texture.cpp tex_ensure_current).
+    // Guarded by dirty_mu: the writes are reported from any thread, the upload reads them on the render thread.
+    struct Write {
+        uint64_t lo = 0, hi = 0;
+        bool precise = true;   // the CPU's own write (the page write watch, WriteTexels): it overrides a level the GPU wrote.
+                               // false: a flushed mapped range, which the game may give wider than what it wrote: it refreshes the
+                               // levels the GPU did not write and leaves the GPU's levels alone.
+        uint64_t id = 0;       // the write's sequence number: an upload clears only the writes it took
+    };
+    mutable std::mutex dirty_mu;
+    std::vector<Write> writes;
+    uint64_t write_seq = 0;            // guarded by dirty_mu
+    bool writes_all = false;           // the whole storage
+    bool writes_all_precise = true;    // ... and the CPU wrote it (not a flushed range)
+    uint64_t writes_all_id = 0;        // the sequence number at which writes_all was set
     std::atomic<bool> destroyed{false};     // finalized by the game
     // Background preparation of the upload data (nvn_texprep.cpp). prep_gen counts the CPU-write notifications; a prepared result is only used
     // when the count has not moved since the job read the storage.
@@ -192,7 +208,14 @@ struct SamplerPool : Obj {
 void texture_registry_add(Texture* t);
 void texture_registry_remove(Texture* t);
 void texture_registry_detach_gpu();   // sets Texture::gpu to null on every registered texture (the images are being freed: gpu::tex_shutdown)
-void textures_cpu_wrote(const void* lo, uint64_t size);      // marks every texture whose storage overlaps [lo, lo+size) cpu_dirty and tells the GPU layer
+void textures_cpu_wrote(const void* lo, uint64_t size, bool precise = true);   // marks every texture whose storage overlaps [lo, lo+size) cpu_dirty and tells the GPU layer
+// The same, with the offsets inside the texture's storage, for the upload to narrow which levels it copies (nvn_gpu_texture.cpp).
+void texture_note_cpu_write(Texture* t, uint64_t off, uint64_t len, bool precise = true);
+void texture_note_cpu_write_all(Texture* t, bool precise = true);   // the whole storage: a flush, a remap, a write through the NVN API
+// Takes a snapshot of the written ranges (and clears them when `clear`), for tex_ensure_current (render thread). `mark` is the sequence
+// number of the snapshot: texture_clear_cpu_writes(mark) drops only the writes the upload used, not one that arrived meanwhile.
+void texture_take_cpu_writes(Texture* t, std::vector<Texture::Write>& out, bool* all, bool* all_precise, uint64_t* mark);
+void texture_clear_cpu_writes(Texture* t, uint64_t mark);     // the upload of snapshot `mark` used the storage: keep later writes
 size_t texture_registry_size();
 // Frame-trace mark with the texture id as its argument (a no-op unless [prof] trace is on): tx.init, tx.write, tx.flush, tx.reg, tx.use.
 void tx_mark(const char* what, const Texture* t);
@@ -267,6 +290,7 @@ struct Window : Obj {
     std::vector<Ref<Texture>> textures;
     int present_interval = 1;
     int active = 0;                         // textures in use (SetNumActiveTextures)
+    uint64_t next_acquire_ns = 0;
     int next_acquire = 0;
     int crop[4] = {0, 0, 0, 0};             // x, y, w, h of the part shown (w == 0: all)
     void* native_window = nullptr;

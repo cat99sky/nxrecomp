@@ -114,6 +114,7 @@ constexpr VkDeviceSize kDummyAttrFloatOffset = 65504, kDummyAttrIntOffset = 6552
 uint64_t pool_imports();
 // Called from destroy_pool_gpu on the render thread.
 void pool_gpu_destroy(PoolGpu* p);
+void pool_init();
 void pool_shutdown();             // destroys every imported pool still alive and the dummy buffer (device idle)
 // Device-local copies of pool pages (S38, [nvn] pool_mirror). resolve_read is resolve_buffer for data draws only read (vertex and index
 // buffers, uniform blocks): it gives the device-local copy when every page of the range is current there, else the pool. The replay calls
@@ -151,6 +152,9 @@ void tex_transition(Texture* t, Frame& f, VkImageLayout layout);
 VkImageLayout tex_layout(Texture* t);
 // The texture has been (or is about to be) written by the GPU: no more uploads from memory until the CPU writes it.
 void tex_mark_gpu_written(Texture* t);
+// The same for one level (a copy or a clear of one level): an upload from the storage then leaves that level alone while it copies the
+// other levels the CPU wrote, which is what Unreal's streamer needs when it re-creates a texture with more levels (nvn_gpu_texture.cpp).
+void tex_mark_gpu_written(Texture* t, uint32_t level);
 VkImage tex_image(Texture* t);
 VkFormat tex_vk_format(Texture* t);
 VkImageAspectFlags tex_aspect(Texture* t);

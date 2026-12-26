@@ -6,6 +6,7 @@
 // and GPU writes are visible through every view of the section.
 #include <algorithm>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <memory>
@@ -25,10 +26,30 @@
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_mirror_cap.h"
+#ifdef __linux__
+#include "nxrt/linux_heap.h"
+#include <unistd.h>
+#endif
 
 namespace nxrt::nvn::be {
 
 namespace gpu { struct Mirror; }
+
+#ifdef __linux__
+struct DmaHeap {
+    VkDevice device = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint64_t generation = 0;
+    uint64_t size = 0;
+    ~DmaHeap() {
+        if (memory) {
+            vkFreeMemory(device, memory, nullptr);
+            vk_gauge_memory_allocs().sub(1);
+            vk_gauge_memory_bytes().sub(static_cast<int64_t>(size));
+        }
+    }
+};
+#endif
 
 struct PoolGpu {
     VkDeviceMemory mem = VK_NULL_HANDLE;
@@ -39,6 +60,9 @@ struct PoolGpu {
     void* view = nullptr;             // private small view of the heap section the import goes through (nullptr: imported at base)
     gpu::Mirror* mirror = nullptr;  // device-local copy of the pages draws read (S38, [nvn] pool_mirror); render thread
     bool mirror_tried = false;
+#ifdef __linux__
+    std::shared_ptr<DmaHeap> heap;    // keeps the backing allocation alive until this pool buffer is destroyed
+#endif
 };
 
 MemoryPool::~MemoryPool() {
@@ -61,14 +85,130 @@ std::mutex g_live_mu;
 std::unordered_set<PoolGpu*> g_live;
 nxrt::GaugeCounter g_gauge_pools_live("nvn.pools_live");   // pools imported and not yet destroyed (g_live)
 
+VkBufferUsageFlags pool_buffer_usage() {
+    return VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+           VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+           (device().features().transform_feedback ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0u);
+}
+
+VkResult make_pool_buffer(VkDeviceSize size, VkExternalMemoryHandleTypeFlagBits handle, VkBuffer* buffer) {
+    VkExternalMemoryBufferCreateInfo external = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    external.handleTypes = handle;
+    VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external};
+    info.size = size;
+    info.usage = pool_buffer_usage();
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    return vkCreateBuffer(vkdev(), &info, nullptr, buffer);
+}
+
+#ifdef __linux__
+std::mutex g_dma_mu;
+std::shared_ptr<DmaHeap> g_dma_heap;
+
+uint32_t cached_host_type(uint32_t bits) {
+    VkPhysicalDeviceMemoryProperties m{};
+    vkGetPhysicalDeviceMemoryProperties(device().physical(), &m);
+    constexpr VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    for (uint32_t i = 0; i < m.memoryTypeCount; ++i)
+        if ((bits & (1u << i)) && (m.memoryTypes[i].propertyFlags & wanted) == wanted) return i;
+    return UINT32_MAX;
+}
+
+// RADV accepts anonymous private pages as host pointers, but rejects shared memfd views. Use an exported
+// coherent GTT allocation as the guest section, so the primary CPU view, its aliases and the GPU see the same bytes.
+bool create_dma_section(uint64_t size, os::mem::Section* section) {
+    VkBuffer probe = VK_NULL_HANDLE;
+    if (make_pool_buffer(65536, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, &probe) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(vkdev(), probe, &req);
+    vkDestroyBuffer(vkdev(), probe, nullptr);
+    const uint32_t type = cached_host_type(req.memoryTypeBits);
+    if (type == UINT32_MAX) return false;
+    VkExportMemoryAllocateInfo export_info = {VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+    export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkMemoryAllocateInfo allocation = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &export_info};
+    allocation.allocationSize = size;
+    allocation.memoryTypeIndex = type;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkResult result = vkAllocateMemory(vkdev(), &allocation, nullptr, &memory);
+    if (result != VK_SUCCESS) {
+        NXLOG_E(kTag, "allocating the %llu MiB DMA-BUF guest heap failed (%d)", (unsigned long long)(size >> 20), result);
+        return false;
+    }
+    // A fresh guest heap has zero-filled pages. Vulkan leaves a new allocation's
+    // contents undefined, unlike the anonymous section used by the CPU backend.
+    void* mapped = nullptr;
+    result = vkMapMemory(vkdev(), memory, 0, size, 0, &mapped);
+    if (result != VK_SUCCESS) {
+        vkFreeMemory(vkdev(), memory, nullptr);
+        return false;
+    }
+    std::memset(mapped, 0, static_cast<size_t>(size));
+    vkUnmapMemory(vkdev(), memory);
+    VkMemoryGetFdInfoKHR info = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+    info.memory = memory;
+    info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    int fd = -1;
+    result = vkGetMemoryFdKHR(vkdev(), &info, &fd);
+    vkFreeMemory(vkdev(), memory, nullptr);   // the exported fd owns the backing independently of the Vulkan device
+    if (result != VK_SUCCESS) return false;
+    section->native = fd;
+    section->size = size;
+    NXLOG_I(kTag, "exported %llu MiB coherent DMA-BUF guest heap", (unsigned long long)(size >> 20));
+    return true;
+}
+
+bool bind_dma_pool(PoolGpu* pool, uint64_t offset, int fd, uint64_t heap_size, uint64_t generation) {
+    std::lock_guard lk(g_dma_mu);
+    VkResult result = make_pool_buffer(pool->size, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, &pool->buffer);
+    if (result != VK_SUCCESS) { close(fd); return false; }
+    vk_gauge_buffers().add(1);
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(vkdev(), pool->buffer, &req);
+    if (offset % req.alignment || offset > heap_size || req.size > heap_size - offset) { close(fd); return false; }
+    if (!g_dma_heap || g_dma_heap->generation != generation) {
+        VkMemoryFdPropertiesKHR props = {VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+        result = vkGetMemoryFdPropertiesKHR(vkdev(), VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &props);
+        const uint32_t type = result == VK_SUCCESS ? cached_host_type(req.memoryTypeBits & props.memoryTypeBits) : UINT32_MAX;
+        if (type == UINT32_MAX) { close(fd); return false; }
+        auto heap = std::make_shared<DmaHeap>();
+        heap->device = vkdev();
+        heap->generation = generation;
+        heap->size = heap_size;
+        VkImportMemoryFdInfoKHR import = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR};
+        import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        import.fd = fd;
+        VkMemoryAllocateInfo allocation = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import};
+        allocation.allocationSize = heap_size;
+        allocation.memoryTypeIndex = type;
+        result = vkAllocateMemory(vkdev(), &allocation, nullptr, &heap->memory);
+        if (result != VK_SUCCESS) { close(fd); return false; }
+        vk_gauge_memory_allocs().add(1);
+        vk_gauge_memory_bytes().add(static_cast<int64_t>(heap_size));
+        g_dma_heap = std::move(heap);  // Vulkan consumed fd on successful import
+    } else {
+        close(fd);
+    }
+    pool->heap = g_dma_heap;
+    return vkBindBufferMemory(vkdev(), pool->buffer, pool->heap->memory, offset) == VK_SUCCESS;
+}
+#endif
+
+void register_pool(PoolGpu* g) {
+    counters().pools_imported.fetch_add(1);
+    { std::lock_guard<std::mutex> lk(g_live_mu); g_live.insert(g); }
+    g_gauge_pools_live.add(1);
+}
+
 PoolGpu* import_pool(MemoryPool* p) {
     ft::Scope zs(ft::zone_id("pool.import"), 0, static_cast<uint32_t>(p->flags) << 16 | static_cast<uint32_t>(std::min<uint64_t>(p->size >> 20, 0xffff)));
     auto* g = new PoolGpu();
     gfx::Device& dev = device();
-    if (!dev.features().external_memory_host || !p->base || !p->size) {
+    if (!p->base || !p->size) {
         g->failed = true;
-        NXLOG_E(kTag, "pool at %p size 0x%llx cannot be imported (%s)", static_cast<void*>(p->base), static_cast<unsigned long long>(p->size),
-                !dev.features().external_memory_host ? "VK_EXT_external_memory_host is missing" : "no storage");
+        NXLOG_E(kTag, "pool at %p size 0x%llx has no storage", static_cast<void*>(p->base), static_cast<unsigned long long>(p->size));
         return g;
     }
     const uint64_t align = std::max<uint64_t>(dev.limits_ext().min_imported_host_alignment, 4096);
@@ -82,7 +222,27 @@ PoolGpu* import_pool(MemoryPool* p) {
     }
     g->base = reinterpret_cast<uint8_t*>(start);
     g->size = size;
+#ifdef __linux__
+    uint64_t offset, last, heap_size, generation;
+    if (size && mem::heap_offset_of(start, &offset) && mem::heap_offset_of(start + size - 1, &last) && last == offset + size - 1) {
+        int fd = mem::duplicate_dma_heap(&heap_size, &generation);
+        if (fd >= 0) {
+            if (bind_dma_pool(g, offset, fd, heap_size, generation)) register_pool(g);
+            else {
+                g->failed = true;
+                NXLOG_E(kTag, "cannot bind pool %p (%llu bytes) at DMA-BUF heap offset %llu", g->base,
+                        (unsigned long long)size, (unsigned long long)offset);
+            }
+            return g;
+        }
+    }
+#endif
 
+    if (!dev.features().external_memory_host) {
+        g->failed = true;
+        NXLOG_E(kTag, "cannot import pool at %p: VK_EXT_external_memory_host is missing", static_cast<void*>(p->base));
+        return g;
+    }
     // Import through a small private view of the same section pages when the pool lies in the heap's primary view (see mem::heap_private_view).
     uint8_t* import_ptr = g->base;
     const bool use_view = nvn_settings().pool_view;      // [nvn] pool_view = 0: import the pool's own address (slow)
@@ -121,16 +281,7 @@ PoolGpu* import_pool(MemoryPool* p) {
     }
     vk_gauge_memory_allocs().add(1);
     vk_gauge_memory_bytes().add(static_cast<int64_t>(size));
-    VkExternalMemoryBufferCreateInfo ebi = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
-    ebi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &ebi};
-    bci.size = size;
-    bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
-                (device().features().transform_feedback ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0u);
-    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    r = vkCreateBuffer(dev.device(), &bci, nullptr, &g->buffer);
+    r = make_pool_buffer(size, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, &g->buffer);
     if (r == VK_SUCCESS) vk_gauge_buffers().add(1);
     if (r == VK_SUCCESS) r = vkBindBufferMemory(dev.device(), g->buffer, g->mem, 0);
     if (r != VK_SUCCESS) {
@@ -138,9 +289,7 @@ PoolGpu* import_pool(MemoryPool* p) {
         g->failed = true;
         return g;
     }
-    counters().pools_imported.fetch_add(1);
-    { std::lock_guard<std::mutex> lk(g_live_mu); g_live.insert(g); }
-    g_gauge_pools_live.add(1);
+    register_pool(g);
     NXLOG_D(kTag, "pool %p imported: 0x%llx bytes, memory type %u", static_cast<void*>(g->base), static_cast<unsigned long long>(size), ty);
     return g;
 }
@@ -268,6 +417,21 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
 }
 }  // namespace
 
+void pool_init() {
+#ifdef __linux__
+    if (device().gpu().driver_id != VK_DRIVER_ID_MESA_RADV || !vkGetMemoryFdKHR || !vkGetMemoryFdPropertiesKHR) return;
+    VkPhysicalDeviceExternalBufferInfo info = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+    info.usage = pool_buffer_usage();
+    info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkExternalBufferProperties props = {VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    vkGetPhysicalDeviceExternalBufferProperties(device().physical(), &info, &props);
+    const auto flags = props.externalMemoryProperties.externalMemoryFeatures;
+    constexpr auto needed = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    if ((flags & needed) == needed && !(flags & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT))
+        mem::set_dma_heap_allocator(create_dma_section);
+#endif
+}
+
 void pool_shutdown() {
     {   // stop the importer first: a pool it is working on finishes, queued ones are dropped
         std::unique_lock<std::mutex> lk(g_pf_mu);
@@ -286,6 +450,10 @@ void pool_shutdown() {
         left.assign(g_live.begin(), g_live.end());
     }
     for (PoolGpu* p : left) pool_gpu_destroy(p);
+#ifdef __linux__
+    mem::set_dma_heap_allocator(nullptr);
+    { std::lock_guard lk(g_dma_mu); g_dma_heap.reset(); }
+#endif
     if (g_dummy_buf.buffer) device().destroy_buffer(g_dummy_buf);
     g_dummy = VK_NULL_HANDLE;
     g_dummy_buf = gfx::Buffer();

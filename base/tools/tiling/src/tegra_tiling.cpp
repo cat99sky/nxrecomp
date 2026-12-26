@@ -29,7 +29,7 @@ void convert_level(const TextureDesc& d, const LevelLayout& lv, uint8_t* tiled_r
     const uint32_t gobs_x = (uint32_t)div_up(row_bytes, kGobWidth);
     const uint32_t mgy = lv.gob_blocks_y, mgz = lv.gob_blocks_z;
     const uint64_t block_bytes = (uint64_t)kGobBytes * mgy * mgz;
-    const uint64_t rob_size = gobs_x * block_bytes;
+    const uint64_t rob_size = lv.tiled_row_gobs * block_bytes;
     const uint64_t slice_size = div_up(lv.blocks_y, kGobRows * mgy) * rob_size;
     const uint32_t zs = log2u(mgz), ys = log2u(mgy);
 
@@ -84,6 +84,14 @@ Layout compute_layout(const TextureDesc& d) {
         !d.linear_stride_align || (is3d && d.layers != 1))
         return out;
 
+    const uint32_t tile_width = d.sparse_tile_width_gobs;
+    constexpr uint32_t tile_bytes = 64 * 1024;
+    constexpr uint32_t gobs_per_tile = tile_bytes / kGobBytes;
+    if (tile_width && (is3d || !pow2(tile_width) || tile_width < 4 || tile_width > gobs_per_tile)) return out;
+    const uint32_t tile_height = tile_width ? gobs_per_tile / tile_width : 0;
+    const uint32_t packaged_width = d.packaged_width_gobs;
+    if (packaged_width && !pow2(packaged_width)) return out;
+    bool packaged_tiled = packaged_width != 0;
     uint32_t mgy = d.gob_blocks_y, mgz = d.gob_blocks_z;
     uint64_t linear = 0, tiled = 0, tiled_untrimmed = 0;
     uint32_t base_gy = d.gob_blocks_y, base_gz = d.gob_blocks_z;  // after the level-0 reduction (layer alignment)
@@ -94,6 +102,14 @@ Layout compute_layout(const TextureDesc& d) {
         lv.depth = std::max(1u, d.depth >> l);
         lv.blocks_x = (uint32_t)div_up(lv.width, d.block_w);
         lv.blocks_y = (uint32_t)div_up(lv.height, d.block_h);
+        const uint64_t row_bytes = static_cast<uint64_t>(lv.blocks_x) * d.bytes_per_block;
+        const bool full_tile = tile_width && row_bytes >= tile_width * kGobWidth && lv.blocks_y >= tile_height * kGobRows;
+        if (l == 0 && full_tile) mgy = tile_height;
+        lv.tiled_row_gobs = div_up(row_bytes, kGobWidth);
+        if (full_tile) lv.tiled_row_gobs = align_up(lv.tiled_row_gobs, tile_width);
+        packaged_tiled = packaged_tiled && row_bytes >= uint64_t(packaged_width) * kGobWidth &&
+                         lv.blocks_y >= d.gob_blocks_y * kGobRows && lv.depth >= d.gob_blocks_z;
+        if (packaged_tiled) lv.tiled_row_gobs = align_up(lv.tiled_row_gobs, packaged_width);
         // the block height halves while the level fits in half a block (cumulative); depth likewise, from level 1 on
         while (lv.blocks_y <= (mgy >> 1) * kGobRows && mgy != 1) mgy >>= 1;
         if (l > 0)
@@ -107,14 +123,12 @@ Layout compute_layout(const TextureDesc& d) {
             while (d.depth <= (base_gz >> 1) && base_gz != 1) base_gz >>= 1;
         }
 
-        const uint64_t row_bytes = (uint64_t)lv.blocks_x * d.bytes_per_block;
         lv.linear_row_stride = align_up(row_bytes, d.linear_stride_align);
         lv.linear_slice_size = lv.linear_row_stride * lv.blocks_y * lv.depth;
         lv.linear_offset = linear;
         linear += lv.linear_slice_size * d.layers;
 
-        const uint64_t gobs_x = div_up(row_bytes, kGobWidth);
-        const uint64_t rob = gobs_x * mgy * mgz * kGobBytes;
+        const uint64_t rob = lv.tiled_row_gobs * mgy * mgz * kGobBytes;
         const uint64_t slice = div_up(lv.blocks_y, kGobRows * mgy) * rob;
         const uint64_t full = div_up(lv.depth, mgz) * slice;
         uint64_t size = full;
@@ -127,8 +141,13 @@ Layout compute_layout(const TextureDesc& d) {
         out.levels.push_back(lv);
     }
     out.linear_size = linear;
-    if (d.layers > 1) {
-        out.tiled_layer_stride = align_up(tiled, (uint64_t)base_gy * base_gz * kGobBytes);
+    if (tile_width) {
+        out.tiled_layer_stride = align_up(tiled, tile_bytes);
+        out.tiled_size = out.tiled_layer_stride * d.layers;
+    } else if (d.layers > 1) {
+        const uint64_t alignment = packaged_width ? uint64_t(packaged_width) * d.gob_blocks_y * d.gob_blocks_z * kGobBytes
+                                                   : uint64_t(base_gy) * base_gz * kGobBytes;
+        out.tiled_layer_stride = align_up(tiled, alignment);
         out.tiled_size = out.tiled_layer_stride * d.layers;
     } else {
         out.tiled_layer_stride = tiled_untrimmed;  // Ryujinx's LayerSize is the untrimmed sum, TotalSize the trimmed one
@@ -168,8 +187,7 @@ bool tile(const TextureDesc& d, const Layout& l, const uint8_t* linear, uint8_t*
 uint64_t tiled_address(const LevelLayout& lv, uint32_t bpb, uint32_t bx, uint32_t by, uint32_t z, uint32_t byte) {
     const uint64_t x = (uint64_t)bx * bpb + byte;
     const uint32_t mgy = lv.gob_blocks_y, mgz = lv.gob_blocks_z;
-    const uint64_t gobs_x = div_up((uint64_t)lv.blocks_x * bpb, kGobWidth);
-    const uint64_t rob = gobs_x * mgy * mgz * kGobBytes;
+    const uint64_t rob = lv.tiled_row_gobs * mgy * mgz * kGobBytes;
     const uint64_t slice = div_up(lv.blocks_y, kGobRows * mgy) * rob;
     const uint32_t yh = by / kGobRows;
     return (uint64_t)(z / mgz) * slice + (uint64_t)(yh / mgy) * rob + (x / 64) * ((uint64_t)kGobBytes * mgy * mgz) +

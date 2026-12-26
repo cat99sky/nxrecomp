@@ -26,6 +26,8 @@ struct TextureDesc {
     uint32_t gob_blocks_y = 1;                  // block height in GOBs of level 0, power of two 1..32
     uint32_t gob_blocks_z = 1;                  // block depth in GOBs of level 0, power of two 1..32 (3D)
     uint32_t linear_stride_align = 4;           // 1 = tight rows, 4 = Ryujinx
+    uint32_t packaged_width_gobs = 0;           // Explicit GOB row and layer alignment from NVN packaged layout byte 1.
+    uint32_t sparse_tile_width_gobs = 0;        // 2D: columns of one 64 KiB tile, 0 for ordinary layout
 };
 
 struct LevelLayout {
@@ -35,6 +37,7 @@ struct LevelLayout {
     uint64_t linear_offset;             // from the start of the linear buffer (layer 0)
     uint64_t linear_row_stride;         // bytes per row
     uint64_t linear_slice_size;         // bytes of one layer's slice (all z) of this level
+    uint64_t tiled_row_gobs;            // physical pitch, including any sparse tile padding
     uint64_t tiled_offset;              // from the start of a layer's tiled data
     uint64_t tiled_size;                // bytes of this level in one layer
 };

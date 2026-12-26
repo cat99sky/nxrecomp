@@ -34,4 +34,9 @@ TexLayout compute_texture_layout(const TextureBuilderInfo& b);
 // Level-0 block height in GOBs of a block-linear 2D texture with that many block rows, when the game gives no packaged layout.
 uint32_t console_block_height(uint32_t block_rows);
 
+// The levels whose storage [off, off + len) reaches, as a bit per level (bit i = level i). ~0: all levels (a layout that cannot be
+// mapped per level, more than 64 levels, or an invalid builder). A caller narrowing an upload of a texture the GPU also wrote
+// (nvn_gpu_texture.cpp tex_ensure_current) copies only the written levels.
+uint64_t levels_for_storage_range(const TextureBuilderInfo& b, uint64_t off, uint64_t len);
+
 }  // namespace nxrt::nvn::be

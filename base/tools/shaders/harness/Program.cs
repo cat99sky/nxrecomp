@@ -40,6 +40,8 @@ namespace SpirvHarness
 
     static class Program
     {
+        // Indexed by the same 16-digit SHA1 prefix as the corpus and shader cache.
+        static readonly Dictionary<string, HashSet<(int, int)>> BufferHandles = new(StringComparer.OrdinalIgnoreCase);
         const uint ComputeMagic = 0x12345679;
         static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
         static bool NoRetry;   // --no-retry: report attempt 1 only (the translator as Ryujinx runs it)
@@ -52,6 +54,21 @@ namespace SpirvHarness
             Debug = args.Contains("--debug-mode");
             try
             {
+                string profile = Opt(args, "--texel-buffers", "");
+                if (profile.Length != 0)
+                {
+                    foreach (string line in File.ReadLines(profile))
+                    {
+                        string[] row = line.Split('#')[0].Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                        if (row.Length == 0) continue;
+                        if (row.Length != 3 || !Regex.IsMatch(row[0], "^[0-9a-fA-F]{16}$") ||
+                            !int.TryParse(row[1], out int cbuf) || !int.TryParse(row[2], out int handle))
+                            throw new ArgumentException($"Invalid texel buffer entry in {profile}: {line}");
+                        if (!BufferHandles.TryGetValue(row[0], out var handles))
+                            BufferHandles[row[0]] = handles = new();
+                        handles.Add((cbuf, handle));
+                    }
+                }
                 if (args.Length >= 2 && args[0] == "--batch") return Batch(args);
                 if (args.Length >= 2 && !args[0].StartsWith("-")) return Single(args);
             }
@@ -59,8 +76,8 @@ namespace SpirvHarness
             {
                 Console.Error.WriteLine(e.Message);
             }
-            Console.Error.WriteLine("usage: spirv_harness <code.bin> <ctrl.bin> [-o out.spv]\n" +
-                                    "       spirv_harness --batch <extracted dir> --out <dir> [--jobs N] [--limit N] [--no-val] [--no-retry] [--debug-mode] [--target-env E] [--host desktop|moltenvk] [--spirv-val PATH]");
+            Console.Error.WriteLine("usage: spirv_harness <code.bin> <ctrl.bin> [-o out.spv] [--texel-buffers FILE]\n" +
+                                    "       spirv_harness --batch <extracted dir> --out <dir> [--texel-buffers FILE] [--jobs N] [--limit N] [--no-val] [--no-retry] [--debug-mode] [--target-env E] [--host desktop|moltenvk] [--spirv-val PATH]");
             return 2;
         }
 
@@ -114,6 +131,9 @@ namespace SpirvHarness
                 _ => ShaderStage.Vertex,
             };
             r.Stage = stage.ToString().ToLowerInvariant();
+            HashSet<(int, int)> bufferHandles = null;
+            if (BufferHandles.Count != 0)
+                BufferHandles.TryGetValue(Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(code))[..16], out bufferHandles);
 
             Stopwatch sw = Stopwatch.StartNew();
             // Attempt 1: normal translation. Attempt 2 (only after an exception, SPIR-V only, unless NoRetry):
@@ -122,7 +142,7 @@ namespace SpirvHarness
             // GenerateCall (see docs/nvn/TRANSLATOR.md, "Failures"). Status "ok-retry" = translated by attempt 2.
             for (int attempt = 1; attempt <= (glsl || NoRetry ? 1 : 2); attempt++)
             {
-                StaticGpuAccessor gpu = new(code, constOff, constSize, stage, ctrl);
+                StaticGpuAccessor gpu = new(code, constOff, constSize, stage, ctrl, bufferHandles);
                 TranslationFlags flags = (compute ? TranslationFlags.Compute : TranslationFlags.None) |
                                          (attempt == 2 || Debug ? TranslationFlags.DebugMode : TranslationFlags.None);
                 TranslationOptions options = new(glsl ? TargetLanguage.Glsl : TargetLanguage.Spirv, TargetApi.Vulkan, flags);

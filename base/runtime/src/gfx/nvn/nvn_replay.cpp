@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <unordered_map>
 
@@ -33,6 +34,7 @@
 #include "extras/fsr1_spatial.h"
 #include "nvn_pipeline.h"
 #include "nvn_shaders.h"
+#include "nvn_buffer_fetch.h"
 
 namespace nxrt::nvn::be::gpu {
 namespace {
@@ -145,6 +147,8 @@ void gpu_wrote(uint64_t addr, uint64_t size, int use) {
     }
 }
 const ProgLayout* g_pl = nullptr;
+const ShaderInfo* g_draw_stages[6]{};
+std::unordered_map<const ShaderInfo*, std::map<std::vector<uint32_t>, std::unique_ptr<ShaderInfo>>> g_fetch_variants;
 VkPipeline g_pipe = VK_NULL_HANDLE;
 VkPrimitiveTopology g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 VkPrimitiveTopology g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
@@ -344,15 +348,15 @@ Target make_target(Texture* t, const TextureViewInfo& v, bool has_view) {
             tg.layer = static_cast<uint32_t>(v.min_layer);
             tg.layers = std::max(1, v.num_layers);
         }
-        else if (t && t->layers > 1 && t->b.target != NVN_TEXTURE_TARGET_3D) tg.layers = t->layers;
         if (v.has_format) {
             const FormatInfo* fi = format_info(v.format);
             if (fi && fi->vk != VK_FORMAT_UNDEFINED) tg.view_format = fi->vk;
         }
-    } else if (t && t->layers > 1 && t->b.target != NVN_TEXTURE_TARGET_3D) {
-        // no view: an array or cube map target is attached with all its layers (layered rendering: a geometry shader picks the layer with
-        // gl_Layer; without it the shaders draw to layer 0)
-        tg.layers = t->layers;
+    }
+    // Zero is an open-ended range, also used by the game's explicit view of its volume colour LUT.
+    if (t && (!has_view || !v.has_layers || v.num_layers == 0)) {
+        const uint32_t total = t->b.target == NVN_TEXTURE_TARGET_3D ? tex_extent(t, tg.level).depth : t->layers;
+        tg.layers = tg.layer < total ? total - tg.layer : 1;
     }
     return tg;
 }
@@ -395,7 +399,7 @@ bool ensure_pass(bool depth_ro = false) {
         if (!t || !tex_gpu(t)) continue;
         const bool fresh = tex_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED;
         tex_transition(t, *F, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        tex_mark_gpu_written(t);
+        tex_mark_gpu_written(t, P.color[i].level);
         VkImageView v = tex_attachment_view(t, P.color[i].level, P.color[i].layer, P.color[i].layers, P.color[i].view_format);
         if (!v) continue;
         colors[i].imageView = v;
@@ -415,7 +419,7 @@ bool ensure_pass(bool depth_ro = false) {
         const bool fresh = tex_layout(dt) == VK_IMAGE_LAYOUT_UNDEFINED;
         const VkImageLayout dlayout = depth_ro ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         tex_transition(dt, *F, dlayout);
-        if (!depth_ro) tex_mark_gpu_written(dt);
+        if (!depth_ro) tex_mark_gpu_written(dt, P.depth.level);
         VkImageView v = tex_attachment_view(dt, P.depth.level, P.depth.layer, P.depth.layers, P.depth.view_format);
         if (v) {
             depth.imageView = stencil.imageView = v;
@@ -540,6 +544,43 @@ TexResolved resolve_texture(const BindingDesc& d) {
         }
     }
     return r;
+}
+
+const ProgLayout* resolve_stage_layout(const ShaderInfo* stages[6]) {
+    const ProgLayout* original = prog_layout(stages);
+    if (!original) return nullptr;
+    std::vector<uint32_t> buffers[6];
+    for (const auto& d : original->bindings) {
+        const auto& b = d.shader->refl.bindings[d.index];
+        if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.set != 2 || b.count != 1 ||
+            b.image.dim != 1 || b.image.arrayed || b.image.ms || b.image.depth) continue;
+        const auto r = resolve_texture(d);
+        if (r.tex && r.tex->b.target == NVN_TEXTURE_TARGET_BUFFER) buffers[d.nvn_stage].push_back(b.binding);
+    }
+    bool changed = false;
+    for (int i = 0; i < 6; ++i) {
+        if (buffers[i].empty()) continue;
+        const ShaderInfo* source = stages[i];
+        auto& cache = g_fetch_variants[source];
+        auto [it, inserted] = cache.try_emplace(buffers[i]);
+        if (inserted) {
+            std::vector<uint32_t> words;
+            if (specialize_buffer_fetches(source->spirv, 2, buffers[i], words)) {
+                auto shader = std::make_unique<ShaderInfo>(*source);
+                shader->spirv = std::move(words);
+                shader->hash = sha1_hex(shader->spirv.data(), shader->spirv.size() * sizeof(uint32_t)).substr(0, 16);
+                for (auto& b : shader->refl.bindings) {
+                    if (b.set == 2 && std::find(buffers[i].begin(), buffers[i].end(), b.binding) != buffers[i].end()) {
+                        b.type = DescriptorType::UniformTexelBuffer;
+                        b.image.dim = 5;
+                    }
+                }
+                it->second = std::move(shader);
+            }
+        }
+        if (it->second) { stages[i] = it->second.get(); changed = true; }
+    }
+    return changed ? prog_layout(stages) : original;
 }
 
 ViewRequest make_request(const DescriptorBinding& b, const TexResolved& r) {
@@ -700,7 +741,92 @@ void feedback_prepare(const ProgLayout& pl) {
 
 // Makes the textures a draw samples current (uploaded, in their sampled layout) and the storage images it binds writable (GENERAL).
 // Ends the pass when it has to touch images. The depth attachment itself is left to the pass.
+struct TexelShadow {
+    Texture* texture;
+    BufRef original;
+    gfx::Buffer aligned;
+    std::map<VkFormat, VkBufferView> views;
+    bool writable;
+};
+std::vector<TexelShadow> g_texel_shadows;
+
+VkFormat texel_buffer_format(Texture* t, const DescriptorBinding& binding, bool sampled) {
+    VkFormat format = t->fmt->vk;
+    // The Maxwell fetch returns the raw 32-bit words. A float SPIR-V image
+    // must read those bits through a float view, as in nxnative tbuf_view_format.
+    if (sampled && binding.image.component == ScalarType::Float) {
+        switch (format) {
+            case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: format = VK_FORMAT_R32_SFLOAT; break;
+            case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: format = VK_FORMAT_R32G32_SFLOAT; break;
+            case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: format = VK_FORMAT_R32G32B32A32_SFLOAT; break;
+            default: break;
+        }
+    }
+    return format;
+}
+
+void prepare_texel_shadows(const ProgLayout& pl) {
+    g_texel_shadows.clear();
+    for (const BindingDesc& d : pl.bindings) {
+        const bool sampled = d.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+        if (!sampled && d.type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) continue;
+        Texture* t = (sampled ? resolve_texture(d) : resolve_image(d)).tex;
+        if (!t || !t->mem || !t->fmt || !t->storage_size) continue;
+        const BufRef br = resolve_buffer(reinterpret_cast<uint64_t>(t->mem), t->storage_size);
+        if (!br.ok || br.avail < t->storage_size || !(br.offset % device().properties().limits.minTexelBufferOffsetAlignment)) continue;
+        auto it = std::find_if(g_texel_shadows.begin(), g_texel_shadows.end(), [t](const auto& s) { return s.texture == t; });
+        if (it == g_texel_shadows.end()) {
+            gfx::Buffer buf;
+            const auto usage = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            if (device().create_buffer(t->storage_size, usage, gfx::MemoryUse::GpuOnly, &buf, "aligned NVN texel view") != VK_SUCCESS) continue;
+            end_pass();
+            memory_barrier(F->cb);
+            const VkBufferCopy copy{br.offset, 0, t->storage_size};
+            vkCmdCopyBuffer(F->cb, br.buffer, buf.buffer, 1, &copy);
+            memory_barrier(F->cb);
+            g_texel_shadows.push_back({t, br, buf, {}, false});
+            it = std::prev(g_texel_shadows.end());
+        }
+        it->writable |= !sampled;
+        const auto fmt = texel_buffer_format(t, d.shader->refl.bindings[d.index], sampled);
+        if (!it->views.count(fmt)) {
+            VkBufferViewCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+            ci.buffer = it->aligned.buffer;
+            ci.format = fmt;
+            ci.range = t->storage_size;
+            VkBufferView view{};
+            if (vkCreateBufferView(vkdev(), &ci, nullptr, &view) == VK_SUCCESS) it->views.emplace(fmt, view);
+        }
+    }
+    for (const auto& shadow : g_texel_shadows) {
+        F->defer([views = shadow.views, buf = shadow.aligned]() mutable {
+            for (auto [format, view] : views) vkDestroyBufferView(vkdev(), view, nullptr);
+            device().destroy_buffer(buf);
+        });
+    }
+}
+
+// Finish shader access before returning a writable shadow to its guest buffer.
+// A subsequent draw can read the same range through a different binding.
+void finish_texel_shadows() {
+    for (const auto& s : g_texel_shadows) {
+        if (!s.writable || s.views.empty()) continue;
+        end_pass();
+        memory_barrier(F->cb);
+        const VkBufferCopy copy{0, s.original.offset, s.texture->storage_size};
+        vkCmdCopyBuffer(F->cb, s.aligned.buffer, s.original.buffer, 1, &copy);
+        memory_barrier(F->cb);
+        gpu_wrote(reinterpret_cast<uint64_t>(s.texture->mem), s.texture->storage_size, kWriteStorage);
+    }
+    if (!g_texel_shadows.empty()) {
+        g_texel_shadows.clear();
+        g_dirty |= kDesc;
+    }
+}
+
 void prepare_textures(const ProgLayout& pl) {
+    prepare_texel_shadows(pl);
     std::vector<Texture*> need, need_storage;
     for (const BindingDesc& d : pl.bindings) {
         if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
@@ -800,13 +926,88 @@ int storage_slot_for(int nvn_stage, int c0_offset) {
 Texture* g_su_tex = nullptr;                 // scene upscaler override (S14), see scene_upscale_for_draw
 VkImageView g_su_view = VK_NULL_HANDLE;
 
+// Texel buffers (NVN_TEXTURE_TARGET_BUFFER): the GPU resource is a VkBufferView over a memory pool's VkBuffer,
+// not an image. The view is cached per (buffer, offset, format, range), and one dummy view serves bindings whose
+// texture is missing or not a buffer, so a descriptor is never left unwritten.
+std::unordered_map<uint64_t, VkBufferView> g_texel_views;
+VkBufferView g_texel_dummy = VK_NULL_HANDLE;
+
+VkBufferView texel_view_for(Texture* t, const DescriptorBinding& binding, bool sampled) {
+    if (!t || t->b.target != NVN_TEXTURE_TARGET_BUFFER || !t->fmt || t->fmt->vk == VK_FORMAT_UNDEFINED || !t->mem || !t->storage_size)
+        return VK_NULL_HANDLE;
+    const BufRef br = resolve_buffer(reinterpret_cast<uint64_t>(t->mem), t->storage_size);
+    if (!br.ok || br.buffer == VK_NULL_HANDLE) {
+        static int logged = 0;
+        if (logged++ < 20)
+            NXLOG_W(kTag, "texel buffer: texture %u storage %p (%llu bytes) is not fully in an importable pool (ok %d, avail %llu): the dummy view is bound",
+                    t->id, static_cast<void*>(t->mem), (unsigned long long)t->storage_size, br.ok ? 1 : 0,
+                    (unsigned long long)br.avail);
+        return VK_NULL_HANDLE;
+    }
+    if (br.avail < t->storage_size) {   // never truncate silently: a short range would read past the texture
+        static int logged = 0;
+        if (logged++ < 20)
+            NXLOG_W(kTag, "texel buffer: texture %u needs %llu bytes but the pool offers %llu at %p: the dummy view is bound",
+                    t->id, (unsigned long long)t->storage_size, (unsigned long long)br.avail, static_cast<void*>(t->mem));
+        return VK_NULL_HANDLE;
+    }
+    const VkFormat format = texel_buffer_format(t, binding, sampled);
+    const auto alignment = device().properties().limits.minTexelBufferOffsetAlignment;
+    if (br.offset % alignment) {
+        for (const auto& s : g_texel_shadows) {
+            if (s.texture != t) continue;
+            auto v = s.views.find(format);
+            if (v != s.views.end()) return v->second;
+        }
+        return VK_NULL_HANDLE;
+    }
+    const VkDeviceSize range = static_cast<VkDeviceSize>(t->storage_size);
+    uint64_t key = reinterpret_cast<uint64_t>(br.buffer);
+    key = (key ^ br.offset) * 1099511628211ull;
+    key = (key ^ static_cast<uint64_t>(format)) * 1099511628211ull;
+    key = (key ^ range) * 1099511628211ull;
+    auto it = g_texel_views.find(key);
+    if (it != g_texel_views.end()) return it->second;
+    VkBufferViewCreateInfo vi = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+    vi.buffer = br.buffer;
+    vi.format = format;
+    vi.offset = br.offset;
+    vi.range = range;
+    VkBufferView v = VK_NULL_HANDLE;
+    if (vkCreateBufferView(vkdev(), &vi, nullptr, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
+    g_texel_views.emplace(key, v);
+    // Positive evidence: the texture id, its element count, where it lives in the pool and the view that was made.
+    static int logged_ok = 0;
+    if (logged_ok++ < 20)
+        NXLOG_I(kTag, "texel buffer: texture %u target %d format %d elements %u bytes %llu | buffer %p offset %llu range %llu view %p",
+                t->id, static_cast<int>(t->b.target), static_cast<int>(t->fmt->vk), t->b.width,
+                (unsigned long long)t->storage_size, static_cast<void*>(br.buffer),
+                (unsigned long long)br.offset, (unsigned long long)range, static_cast<void*>(v));
+    return v;
+}
+
+VkBufferView texel_dummy_view() {
+    if (g_texel_dummy) return g_texel_dummy;
+    const VkBuffer buf = dummy_buffer();
+    if (buf == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    VkBufferViewCreateInfo vi = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+    vi.buffer = buf;
+    vi.format = VK_FORMAT_R32_UINT;
+    vi.offset = 0;
+    vi.range = 4;
+    if (vkCreateBufferView(vkdev(), &vi, nullptr, &g_texel_dummy) != VK_SUCCESS) g_texel_dummy = VK_NULL_HANDLE;
+    return g_texel_dummy;
+}
+
 VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
     std::vector<VkWriteDescriptorSet> writes;
     std::vector<VkDescriptorBufferInfo> binfo;
     std::vector<VkDescriptorImageInfo> iinfo;
+    std::vector<VkBufferView> tinfo;
     const size_t nb = pl.bindings.size();
     binfo.reserve(nb);
     iinfo.reserve(nb);
+    tinfo.reserve(nb);
     uint64_t key = 1469598103934665603ull + set;
     auto mix = [&](uint64_t v) { key = (key ^ v) * 1099511628211ull; };
     mix(reinterpret_cast<uint64_t>(pl.layout));
@@ -884,6 +1085,17 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
         } else if (d.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
             VkDescriptorImageInfo ii = {dummy_sampler(), dummy_view(view_type_for(b), b.image.depth), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             TexResolved r = resolve_texture(d);
+            if (r.tex && r.tex->b.target == NVN_TEXTURE_TARGET_BUFFER) {
+                // Static translation needs the draw-time texture type for Maxwell integer fetches.
+                // Record the shader and handle once so the offline cache can reproduce the binding.
+                static std::unordered_map<const ShaderInfo*, std::vector<int>> reported;
+                auto& bindings = reported[d.shader];
+                if (std::find(bindings.begin(), bindings.end(), d.index) == bindings.end()) {
+                    bindings.push_back(d.index);
+                    NXLOG_W(kTag, "sampled buffer translated as image: shader %s bank %d word %d (%s)",
+                            d.shader->hash.c_str(), b.nvn.default_bank ? -1 : b.nvn.bank, b.nvn.word, b.name.c_str());
+                }
+            }
             if (r.tex) {
                 const auto fb = g_fb_use.find(r.tex);
                 if (fb != g_fb_use.end()) r.tex = fb->second;
@@ -937,6 +1149,24 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
             iinfo.push_back(ii);
             w.pImageInfo = &iinfo.back();
             mix(reinterpret_cast<uint64_t>(ii.imageView));
+        } else if (d.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || d.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+            // A texel buffer: the texture's storage range as a VkBufferView. A texture that is missing or not a
+            // buffer gets the dummy view, so the descriptor is always written (an unwritten storage descriptor
+            // made Vulkan validation fail and could lose the device).
+            // Sampled buffers use nvnCommandBufferBindTexture, while writable buffers use BindImage.
+            TexResolved r = d.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ? resolve_texture(d) : resolve_image(d);
+            VkBufferView bv = texel_view_for(r.tex, b, d.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+            if (!bv) {
+                if (r.tex) NXLOG_W(kTag, "texel buffer: texture %u (%s %dx%dx%d target %d) has no buffer view: the dummy view is bound",
+                                   r.tex->id, r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height, r.tex->b.depth,
+                                   static_cast<int>(r.tex->b.target));
+                log_once("texel-buffer-dummy", "a texel buffer binding has no usable buffer: the dummy view is bound");
+                bv = texel_dummy_view();
+            }
+            tinfo.push_back(bv);
+            w.pTexelBufferView = &tinfo.back();
+            w.descriptorCount = 1;
+            mix(reinterpret_cast<uint64_t>(bv));
         } else {
             note_unsupported("texel buffer descriptors (the binding stays unwritten)");
             continue;
@@ -963,9 +1193,9 @@ void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
 
 bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     std::memset(&key, 0, sizeof key);
-    key.stage[0] = S.stage[kVertex];
-    key.stage[1] = S.stage[kFragment];
-    key.stage[2] = S.stage[kGeometry];
+    key.stage[0] = g_draw_stages[kVertex];
+    key.stage[1] = g_draw_stages[kFragment];
+    key.stage[2] = g_draw_stages[kGeometry];
     const ShaderInfo* vs = key.stage[0];
     // attributes: those the vertex shader reads. An input array takes one location per element. A location the game did not set up
     // (no attribute, or a disabled one) still has to exist in the pipeline; it reads (0, 0, 0, 1) from a dummy binding.
@@ -1174,7 +1404,11 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (debug_on() && S.stage[kFragment] && debug_skip_draw(S.stage[kFragment]->hash, g_draw_idx)) return false;
     if (g_dirty & (kPipe | kDesc)) {
         const ShaderInfo* stages[6] = {vs, S.stage[kFragment], S.stage[kGeometry], nullptr, nullptr, nullptr};
-        g_pl = prog_layout(stages);
+        g_pl = resolve_stage_layout(stages);
+        if (!std::equal(stages, stages + 6, g_draw_stages)) {
+            std::copy(stages, stages + 6, g_draw_stages);
+            g_dirty |= kPipe;
+        }
     }
     if (debug_on() && !nvn_debug().trace_after_fs.empty() && !g_trigger_done && trigger_time_ok() && S.stage[kFragment] &&
         S.stage[kFragment]->hash.compare(0, nvn_debug().trace_after_fs.size(), nvn_debug().trace_after_fs) == 0) {
@@ -1564,7 +1798,8 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     TRACE("dispatch %u %u %u indirect %llx cs %s", x, y, z, static_cast<unsigned long long>(indirect), cs ? cs->hash.c_str() : "-");
     if (!cs) return;
     const ShaderInfo* stages[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, cs};
-    const ProgLayout* pl = prog_layout(stages);
+    const ProgLayout* pl = resolve_stage_layout(stages);
+    cs = stages[kCompute];
     if (!pl) return;
     prepare_textures(*pl);
     end_pass();
@@ -1696,7 +1931,7 @@ void do_clear_texture(const P_ClearTexture& p) {
     SubRes s = sub_of(p.view, p.has_view);
     tex_ensure_current(t, *F);
     tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    tex_mark_gpu_written(t);
+    tex_mark_gpu_written(t, s.level);
     if (p.has_region) {
         const VkExtent3D e = tex_extent(t, s.level);
         if (p.region.x != 0 || p.region.y != 0 || (p.region.w && static_cast<uint32_t>(p.region.w) < e.width) || (p.region.h && static_cast<uint32_t>(p.region.h) < e.height))
@@ -1746,21 +1981,28 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     if (tex_is_depth(t)) c.imageSubresource.aspectMask = tex_aspect(t) & VK_IMAGE_ASPECT_DEPTH_BIT;
     c.imageOffset = {r.x, r.y, r.z};
     c.imageExtent = {rw, rh, rd};
-    if (t->b.target != NVN_TEXTURE_TARGET_3D && t->layers > 1 && !p.has_view) { c.imageSubresource.layerCount = tex_layers(t); c.imageExtent.depth = 1; }
-    if (t->b.target != NVN_TEXTURE_TARGET_3D && rd > 1) { c.imageSubresource.layerCount = rd; c.imageSubresource.baseArrayLayer = s.layer + static_cast<uint32_t>(std::max(0, r.z)); c.imageOffset.z = 0; c.imageExtent.depth = 1; }
-    BufRef br = resolve_buffer(p.address, stride * ((rh + bh - 1) / bh) * rd);
+    if (t->b.target != NVN_TEXTURE_TARGET_3D) {
+        c.imageSubresource.baseArrayLayer += static_cast<uint32_t>(std::max(0, r.z));
+        c.imageSubresource.layerCount = p.has_region ? rd :
+            (p.has_view && p.view.has_layers ? static_cast<uint32_t>(std::max(1, p.view.num_layers)) : tex_layers(t) - s.layer);
+        c.imageOffset.z = 0;
+        c.imageExtent.depth = 1;
+    }
+    const uint64_t slice_bytes = p.image_stride > 0 ? static_cast<uint64_t>(p.image_stride) : stride * ((rh + bh - 1) / bh);
+    const uint32_t slices = t->b.target == NVN_TEXTURE_TARGET_3D ? rd : c.imageSubresource.layerCount;
+    BufRef br = resolve_buffer(p.address, slice_bytes * slices);
     c.bufferOffset = br.offset;
     if (to_texture) {
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         tev(t, "copy_buffer_to_texture", p.address, p.has_view ? 1 : 0);
-        tex_mark_gpu_written(t);
+        tex_mark_gpu_written(t, s.level);
         vkCmdCopyBufferToImage(F->cb, br.buffer, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
     } else {
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, br.buffer, 1, &c);
-        gpu_wrote(p.address, stride * ((rh + bh - 1) / bh) * rd, kWriteImageCopy);
+        gpu_wrote(p.address, slice_bytes * slices, kWriteImageCopy);
     }
     memory_barrier(F->cb);
     counters().copies.fetch_add(1, std::memory_order_relaxed);
@@ -1780,29 +2022,39 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
     tex_transition(s, *F, same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (!same) tex_transition(d, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     tev(d, "copy_texture_to_texture", reinterpret_cast<uint64_t>(s), 0);
-    tex_mark_gpu_written(d);
+    tex_mark_gpu_written(d, ds.level);
     const VkImageLayout sl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     const VkImageLayout dl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     const VkImageAspectFlags sa = tex_aspect(s), da = tex_aspect(d);
+    // NVN uses region Z for both volume slices and array layers. Vulkan represents them separately.
+    const bool src_volume = s->b.target == NVN_TEXTURE_TARGET_3D;
+    const bool dst_volume = d->b.target == NVN_TEXTURE_TARGET_3D;
+    const uint32_t src_layers = src_volume ? 1u : static_cast<uint32_t>(std::max(1, sr.d));
+    const uint32_t dst_layers = dst_volume ? 1u : static_cast<uint32_t>(std::max(1, dr.d));
+    const VkImageSubresourceLayers src_sub{sa, ss.level, ss.layer + (src_volume ? 0u : static_cast<uint32_t>(sr.z)), src_layers};
+    const VkImageSubresourceLayers dst_sub{da, ds.level, ds.layer + (dst_volume ? 0u : static_cast<uint32_t>(dr.z)), dst_layers};
+    const int32_t src_z = src_volume ? sr.z : 0, dst_z = dst_volume ? dr.z : 0;
+    tev(d, "copy_src_layer_level", src_sub.baseArrayLayer, src_sub.mipLevel);
+    tev(d, "copy_dst_layer_level", dst_sub.baseArrayLayer, dst_sub.mipLevel);
     const bool same_size = sr.w == dr.w && sr.h == dr.h && sr.d == dr.d;
     const bool same_fmt = tex_vk_format(s) == tex_vk_format(d);
     if (same_size && same_fmt) {
         VkImageCopy c = {};
-        c.srcSubresource = {sa, ss.level, ss.layer, 1};
-        c.dstSubresource = {da, ds.level, ds.layer, 1};
-        c.srcOffset = {sr.x, sr.y, sr.z};
-        c.dstOffset = {dr.x, dr.y, dr.z};
-        c.extent = {static_cast<uint32_t>(sr.w), static_cast<uint32_t>(sr.h), static_cast<uint32_t>(std::max(1, sr.d))};
-        if (s->b.target != NVN_TEXTURE_TARGET_3D && sr.d > 1) { c.srcSubresource.layerCount = c.dstSubresource.layerCount = sr.d; c.extent.depth = 1; c.srcOffset.z = c.dstOffset.z = 0; }
+        c.srcSubresource = src_sub;
+        c.dstSubresource = dst_sub;
+        c.srcOffset = {sr.x, sr.y, src_z};
+        c.dstOffset = {dr.x, dr.y, dst_z};
+        c.extent = {static_cast<uint32_t>(sr.w), static_cast<uint32_t>(sr.h),
+                    static_cast<uint32_t>(src_volume || dst_volume ? std::max(1, sr.d) : 1)};
         vkCmdCopyImage(F->cb, tex_image(s), sl, tex_image(d), dl, 1, &c);
     } else {
         VkImageBlit b = {};
-        b.srcSubresource = {sa, ss.level, ss.layer, 1};
-        b.dstSubresource = {da, ds.level, ds.layer, 1};
-        b.srcOffsets[0] = {sr.x, sr.y, sr.z};
-        b.srcOffsets[1] = {sr.x + sr.w, sr.y + sr.h, sr.z + std::max(1, sr.d)};
-        b.dstOffsets[0] = {dr.x, dr.y, dr.z};
-        b.dstOffsets[1] = {dr.x + dr.w, dr.y + dr.h, dr.z + std::max(1, dr.d)};
+        b.srcSubresource = src_sub;
+        b.dstSubresource = dst_sub;
+        b.srcOffsets[0] = {sr.x, sr.y, src_z};
+        b.srcOffsets[1] = {sr.x + sr.w, sr.y + sr.h, src_z + (src_volume ? std::max(1, sr.d) : 1)};
+        b.dstOffsets[0] = {dr.x, dr.y, dst_z};
+        b.dstOffsets[1] = {dr.x + dr.w, dr.y + dr.h, dst_z + (dst_volume ? std::max(1, dr.d) : 1)};
         vkCmdBlitImage(F->cb, tex_image(s), sl, tex_image(d), dl, 1, &b, (p.flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     memory_barrier(F->cb);
@@ -1816,7 +2068,7 @@ void do_downsample(const P_Downsample& p) {
     if (tex_is_depth(s)) { note_unsupported("Downsample of a depth texture"); return; }
     tex_transition(s, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     tex_transition(d, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    tex_mark_gpu_written(d);
+    tex_mark_gpu_written(d, 0);
     VkImageResolve rs = {};
     rs.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     rs.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1980,20 +2232,19 @@ void run_list(const CmdList& list, int depth) {
                     S.color_tex[i] = i < p.count ? Ref<Texture>::share(p.color[i].tex) : Ref<Texture>();
                     if (i < p.count) { S.color_view[i] = p.color[i].view; S.color_has_view[i] = p.color[i].has_view != 0; }
                     else S.color_has_view[i] = false;
-                    const TextureViewInfo& v = S.color_view[i];
-                    const bool hv = S.color_has_view[i];
-                    S.color_level[i] = hv && v.has_levels ? static_cast<uint32_t>(v.min_level) : 0;
-                    S.color_layer[i] = hv && v.has_layers ? static_cast<uint32_t>(v.min_layer) : 0;
-                    S.color_layers[i] = hv && v.has_layers ? static_cast<uint32_t>(v.num_layers) : (S.color_tex[i] ? static_cast<uint32_t>(S.color_tex[i]->layers) : 0u);
+                    const Target target = make_target(S.color_tex[i].get(), S.color_view[i], S.color_has_view[i]);
+                    S.color_level[i] = target.level;
+                    S.color_layer[i] = target.layer;
+                    S.color_layers[i] = target.layers;
                 }
                 S.depth_tex = Ref<Texture>::share(p.depth.tex);
                 S.depth_view = p.depth.view;
                 S.depth_has_view = p.depth.has_view != 0;
                 break;
             }
-            case Op::DrawArrays: do_draw_arrays(r.payload<P_DrawArrays>()); break;
-            case Op::DrawElements: do_draw_elements(r.payload<P_DrawElements>()); break;
-            case Op::DrawIndirect: do_draw_indirect(r.payload<P_DrawIndirect>()); break;
+            case Op::DrawArrays: do_draw_arrays(r.payload<P_DrawArrays>()); finish_texel_shadows(); break;
+            case Op::DrawElements: do_draw_elements(r.payload<P_DrawElements>()); finish_texel_shadows(); break;
+            case Op::DrawIndirect: do_draw_indirect(r.payload<P_DrawIndirect>()); finish_texel_shadows(); break;
             case Op::DrawTexture: note_unsupported("DrawTexture"); break;
             case Op::ClearColor: do_clear_color(r.payload<P_ClearColor>()); break;
             case Op::ClearDepthStencil: do_clear_depth_stencil(r.payload<P_ClearDepthStencil>()); break;
@@ -2032,8 +2283,8 @@ void run_list(const CmdList& list, int depth) {
                 if (n) do_write_memory(p.address + static_cast<uint64_t>(p.offset), data, n);
                 break;
             }
-            case Op::Dispatch: { const auto& p = r.payload<P_Dispatch>(); do_dispatch(p.x, p.y, p.z, 0); break; }
-            case Op::DispatchIndirect: do_dispatch(0, 0, 0, r.payload<P_DispatchIndirect>().address); break;
+            case Op::Dispatch: { const auto& p = r.payload<P_Dispatch>(); do_dispatch(p.x, p.y, p.z, 0); finish_texel_shadows(); break; }
+            case Op::DispatchIndirect: do_dispatch(0, 0, 0, r.payload<P_DispatchIndirect>().address); finish_texel_shadows(); break;
             case Op::ReportCounter: {
                 const auto& p = r.payload<P_Counter>();
                 struct { uint64_t counter, timestamp; } rep = {1, timestamp_ns()};   // counters other than samples passed are reported as non-zero
@@ -2296,6 +2547,8 @@ void replay_shutdown() {
     g_set_cache.clear();
     g_fb_use.clear();
     g_fb_clone.clear();
+    g_fetch_variants.clear();
+    std::fill_n(g_draw_stages, 6, nullptr);
     g_fb_clone_n.store(0, std::memory_order_relaxed);
 }
 

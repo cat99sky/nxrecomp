@@ -35,8 +35,10 @@ namespace SpirvHarness
         // Draw-time queries the translator made for this shader (what a runtime variant would have to key on).
         public readonly SortedSet<string> DrawTimeQueries = new();
 
-        public StaticGpuAccessor(byte[] code, int constOff, int constSize, ShaderStage stage, byte[] ctrl)
+        readonly IReadOnlySet<(int, int)> _bufferHandles;
+        public StaticGpuAccessor(byte[] code, int constOff, int constSize, ShaderStage stage, byte[] ctrl, IReadOnlySet<(int, int)> bufferHandles = null)
         {
+            _bufferHandles = bufferHandles;
             // Pad so that the decoder may read past the program end (it asks for minimum sizes) without bounds errors.
             _code = new byte[(code.Length + 0x1000 + 7) & ~7];
             code.CopyTo(_code, 0);
@@ -115,7 +117,7 @@ namespace SpirvHarness
         public SamplerType QuerySamplerType(int handle, int cbufSlot = -1)
         {
             DrawTimeQueries.Add("samplerType");
-            return SamplerType.Texture2D;
+            return _bufferHandles?.Contains((cbufSlot, handle)) == true ? SamplerType.TextureBuffer : SamplerType.Texture2D;
         }
 
         public bool QueryTextureCoordNormalized(int handle, int cbufSlot = -1)

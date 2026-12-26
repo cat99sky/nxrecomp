@@ -228,18 +228,21 @@ NXTEST(layout_literal_sizes) {
         // 1x1 R8: one 64 x 8 GOB area, 512 bytes.
         {"R8 1x1", mk(NVN_TEXTURE_TARGET_2D, 1, 1, 1, 1, NVN_FORMAT_R8), 512, 512, 1},
         // 64x64 RGBA8, one level: 256 bytes per row, 64 rows = 8 GOB rows at block height 8: 256 * 64.
-        {"RGBA8 64x64 L1", mk(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 1, NVN_FORMAT_RGBA8), 16384, 4096, 1},
+        {"RGBA8 64x64 L1", mk(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 1, NVN_FORMAT_RGBA8), 16384, 512, 1},
         // 64x64 RGBA8 with 7 levels: 16384 + 4096 (32^2, block 4) + 1024 (16^2, block 2) + 4 x 512 (8^2 .. 1^2) = 23552.
-        {"RGBA8 64x64 L7", mk(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 7, NVN_FORMAT_RGBA8), 23552, 4096, 7},
+        {"RGBA8 64x64 L7", mk(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 7, NVN_FORMAT_RGBA8), 23552, 512, 7},
         // BC1 256x256 (64x64 blocks of 8 bytes) with 9 levels: 32768 + 8192 + 2048 + 6 x 512 = 46080.
-        {"BC1 256x256 L9", mk(NVN_TEXTURE_TARGET_2D, 256, 256, 1, 9, NVN_FORMAT_RGBA_DXT1), 46080, 4096, 9},
+        {"BC1 256x256 L9", mk(NVN_TEXTURE_TARGET_2D, 256, 256, 1, 9, NVN_FORMAT_RGBA_DXT1), 46080, 512, 9},
         // ASTC 8x5 (16 bytes per block) 100x100: 13 x 20 blocks, rows 208 -> 256 bytes, 20 rows at block height 2 (1.5 x 20 = 30 >= 16): 256 * 32.
-        {"ASTC 8x5 100x100", mk(NVN_TEXTURE_TARGET_2D, 100, 100, 1, 1, NVN_FORMAT_RGBA_ASTC_8x5), 8192, 1024, 1},
+        {"ASTC 8x5 100x100", mk(NVN_TEXTURE_TARGET_2D, 100, 100, 1, 1, NVN_FORMAT_RGBA_ASTC_8x5), 8192, 512, 1},
         // Cube RGBA8 16x16 with 5 levels: 1024 + 4 x 512 = 3072 per face, 6 faces (aligned to 1024: already aligned).
-        {"cube RGBA8 16 L5", mk(NVN_TEXTURE_TARGET_CUBEMAP, 16, 16, 1, 5, NVN_FORMAT_RGBA8), 6 * 3072, 1024, 5},
+        {"cube RGBA8 16 L5", mk(NVN_TEXTURE_TARGET_CUBEMAP, 16, 16, 1, 5, NVN_FORMAT_RGBA8), 6 * 3072, 512, 5},
         // 2D array R8 20x20, 2 layers, 2 levels: block height 2 (30 >= 16): level 0 is 64 x 32 = 2048, level 1 (10 rows, still 2 GOBs) is
         // 64 x 16 = 1024: 3072 per layer, already a multiple of the 1024 alignment -> 6144.
-        {"2D array R8 20x20 x2 L2", mk(NVN_TEXTURE_TARGET_2D_ARRAY, 20, 20, 2, 2, NVN_FORMAT_R8), 6144, 1024, 2},
+        {"2D array R8 20x20 x2 L2", mk(NVN_TEXTURE_TARGET_2D_ARRAY, 20, 20, 2, 2, NVN_FORMAT_R8), 6144, 512, 2},
+        {"1D array layers in height", mk(NVN_TEXTURE_TARGET_1D_ARRAY, 64, 8, 1, 1, NVN_FORMAT_RGBA8), 16384, 512, 1},
+        {"cube array depth in faces", mk(NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, 64, 64, 6, 7, NVN_FORMAT_RGBA16F), 270336, 512, 7},
+        {"minimal RGB565", mk(NVN_TEXTURE_TARGET_2D, 320, 320, 1, 1, NVN_FORMAT_RGB565, 0x200), 204800, 512, 1},
         // R8 3x1 asking for 10 levels: a 3-wide texture has 2 levels (floor(log2 3) + 1), 512 each.
         {"R8 3x1 L10 clamped", mk(NVN_TEXTURE_TARGET_2D, 3, 1, 1, 10, NVN_FORMAT_R8), 1024, 512, 2},
         // 1D R8 1000 wide: one block row, 1024-byte rows, 8 rows (block height 1): 8192.
@@ -247,9 +250,9 @@ NXTEST(layout_literal_sizes) {
         // 3D RGBA8 33x33x33, 1 level: 3 slabs of 16 slices, untrimmed (the game's buffers are untrimmed): 368640.
         {"3D RGBA8 33^3", mk(NVN_TEXTURE_TARGET_3D, 33, 33, 33, 1, NVN_FORMAT_RGBA8), 368640, 512, 1},
         // Pitch-linear R8 100x10: row 100 bytes padded to 32 -> 128, 10 rows: 1280; alignment 0x1000.
-        {"linear R8 100x10", mk(NVN_TEXTURE_TARGET_2D, 100, 10, 1, 1, NVN_FORMAT_R8, NVN_TEXTURE_FLAGS_LINEAR), 1280, 0x1000, 1},
+        {"linear R8 100x10", mk(NVN_TEXTURE_TARGET_2D, 100, 10, 1, 1, NVN_FORMAT_R8, NVN_TEXTURE_FLAGS_LINEAR), 1280, 32, 1},
         // Multisample RGBA8 64x64, 4 samples: one level, 4 x 16384.
-        {"MS RGBA8 64x64 x4", mk(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 64, 64, 1, 7, NVN_FORMAT_RGBA8), 4 * 16384, 4096, 1},
+        {"MS RGBA8 64x64 x4", mk(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 64, 64, 1, 7, NVN_FORMAT_RGBA8), 4 * 16384, 512, 1},
     };
     for (Case& c : cases) {
         if (std::strstr(c.name, "MS ")) c.b.samples = 4;
@@ -273,8 +276,8 @@ NXTEST(layout_packaged_block_height_and_rejects) {
     CHECK(packed.valid);
     CHECK_EQ(packed.storage_size, 1536u);   // 1 GOB: 64 x 24 rows
     CHECK_EQ(packed.alignment, 512u);
-    b.packaged_layout[0] = 7;               // out of the range smo accepts (0..4): the default rule is used
-    CHECK_EQ(be::compute_texture_layout(b).storage_size, 2048u);
+    b.packaged_layout[0] = 7;               // unsupported packaged block height
+    CHECK(!be::compute_texture_layout(b).valid);
 
     // A texel buffer: one untiled row of width elements.
     const auto tb = be::compute_texture_layout(mk(NVN_TEXTURE_TARGET_BUFFER, 64, 1, 1, 1, NVN_FORMAT_RGBA8));
@@ -325,7 +328,7 @@ NXTEST(layout_random_sweep_matches_reference_and_tegra) {
         const RefLayer r = ref_2d(w, h, ref_levels(w, h, requested), f.bw, f.bh, f.bpb);
         const uint64_t ref_total = layers > 1 ? align_up(r.bytes, r.align) * layers : r.bytes;
         CHECK_MSG(L.storage_size == ref_total, "storage equals the independent GOB formula");
-        CHECK_MSG(L.alignment == r.align, "alignment equals the independent GOB formula");
+        CHECK_MSG(L.alignment == 512, "ordinary block-linear storage starts on a 512-byte boundary");
         CHECK_MSG(L.levels == ref_levels(w, h, requested), "levels equal the clamp");
         // tegra on the same description: its tiled size for one layer equals the reference for one layer.
         if (layers == 1) {
@@ -497,7 +500,7 @@ NXTEST(initialize_getters_and_finalize) {
     NVNtextureBuilder bld;
     build(a, bld, pool, NVN_TEXTURE_TARGET_2D, 64, 64, 1, 7, NVN_FORMAT_RGBA8);
     CHECK_EQ(a.bget_size(&bld), 23552u);
-    CHECK_EQ(a.bget_align(&bld), 4096u);
+    CHECK_EQ(a.bget_align(&bld), 512u);
     CHECK_EQ(a.bget_class(&bld), 0);
     CHECK_EQ(a.bget_zcull(&bld), 0u);
     NVNtextureSparseTileLayout sparse{};
@@ -595,7 +598,7 @@ NXTEST(builder_storage_queries_match_the_texture) {
     NVNtextureBuilder bld;
     build(a, bld, pool, NVN_TEXTURE_TARGET_2D_ARRAY, 20, 20, 2, 2, NVN_FORMAT_R8);
     CHECK_EQ(a.bget_size(&bld), 6144u);
-    CHECK_EQ(a.bget_align(&bld), 1024u);
+    CHECK_EQ(a.bget_align(&bld), 512u);
     NVNtexture tex;
     std::memset(&tex, 0, sizeof tex);
     CHECK_EQ(a.init(&tex, &bld), 1);
@@ -685,14 +688,39 @@ NXTEST(builder_packaged_layout_and_stride_change_the_size) {
     std::memset(&pk, 0, sizeof pk);
     a.blayout(&bld, &pk);                 // byte 0 = 0: one GOB of block height
     CHECK_EQ(a.bget_size(&bld), 1536u);
-    pk.layout[0] = 7;                     // not a log2 the rule accepts: the default is used again
+    pk.layout[0] = 7;                     // unsupported block height
     a.blayout(&bld, &pk);
-    CHECK_EQ(a.bget_size(&bld), 2048u);
+    CHECK_EQ(a.bget_size(&bld), 0u);
     // Pitch-linear with an explicit stride: 256 bytes per row, 20 rows.
     a.bflags(&bld, NVN_TEXTURE_FLAGS_LINEAR);
     a.bstride(&bld, 256);
     CHECK_EQ(a.bget_size(&bld), 5120u);
-    CHECK_EQ(a.bget_align(&bld), 4096u);
+    CHECK_EQ(a.bget_align(&bld), 32u);
+}
+
+NXTEST(cube_region_z_starts_at_the_requested_face) {
+    setup();
+    Api a;
+    Pool pool(1 << 16);
+    NVNtextureBuilder bld;
+    build(a, bld, pool, NVN_TEXTURE_TARGET_CUBEMAP, 8, 8, 1, 1, NVN_FORMAT_R8);
+    NVNtexture tex{};
+    REQUIRE(a.init(&tex, &bld));
+    NVNtextureView view;
+    a.vdefaults(&view);
+    a.vlayers(&view, 1, 5);
+    auto two = region(0, 0, 1, 8, 8, 2);
+    std::vector<uint8_t> input(128), faces(6 * 64);
+    std::fill(input.begin(), input.begin() + 64, 2);
+    std::fill(input.begin() + 64, input.end(), 3);
+    a.write(&tex, &view, &two, input.data());
+    auto all = region(0, 0, 0, 8, 8, 6);
+    a.read(&tex, nullptr, &all, faces.data());
+    for (unsigned i = 0; i < faces.size(); ++i) {
+        const auto face = i / 64;
+        CHECK_EQ(faces[i], (face == 2 || face == 3) ? face : 0u);
+    }
+    a.finalize(&tex);
 }
 
 NXTEST(array_layer_and_view_offset) {
@@ -767,7 +795,7 @@ NXTEST(pitch_linear_round_trip_and_strides) {
     std::memset(&tex, 0, sizeof tex);
     CHECK_EQ(a.init(&tex, &bld), 1);
     CHECK_EQ(a.storage_size(&tex), 1280);
-    CHECK_EQ(a.bget_align(&bld), 4096u);
+    CHECK_EQ(a.bget_align(&bld), 32u);
     be::Texture* host = be::host_of<be::Texture>(&tex);
     CHECK(host && !host->block_linear);
 

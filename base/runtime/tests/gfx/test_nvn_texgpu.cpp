@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <nxrt/config.h>
+#include <nxrt/memory.h>
 #include <nxrt/os/process.h>
 
 #include "nvn_settings.h"
@@ -214,6 +215,46 @@ void teardown(Rig& r) {
 
 }  // namespace
 
+NXTEST(pool_gpu_write_visible_through_heap_alias) {
+    Rig r;
+    if (!bring_up(r)) { CHECK(false); return; }
+    const uint64_t granule = mem::kAllocGranularity;
+    const bool committed = mem::heap_create(4 * granule) && mem::heap_commit(granule, granule);
+    CHECK(committed);
+    const uint64_t alias = committed ? mem::heap_alias(granule, granule) : 0;
+    CHECK(alias != 0);
+    if (alias) {
+        be::MemoryPool pool;
+        pool.gpu_base = mem::kHeapBase + granule;
+        pool.base = reinterpret_cast<uint8_t*>(pool.gpu_base);
+        pool.size = granule;
+        be::pool_register(&pool);
+        auto* words = reinterpret_cast<uint32_t*>(alias);
+        words[0] = 0x1234abcd;
+        words[1] = 0;
+        gpu::run_on_render_thread([&] {
+            const auto binding = gpu::resolve_buffer(pool.gpu_base, 8);
+            CHECK(binding.ok);
+            if (!binding.ok) return;
+            CHECK(r.dev->submit_once([&](VkCommandBuffer cb) {
+                VkBufferCopy copy{binding.offset, binding.offset + 4, 4};
+                vkCmdCopyBuffer(cb, binding.buffer, binding.buffer, 1, &copy);
+                VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                                     1, &barrier, 0, nullptr, 0, nullptr);
+            }));
+        });
+        CHECK_EQ(words[1], 0x1234abcdu);
+        CHECK_EQ(reinterpret_cast<uint32_t*>(pool.base)[1], words[1]);
+        be::pool_unregister(&pool);
+        CHECK(mem::heap_alias_unmap(alias));
+    }
+    teardown(r);
+    mem::shutdown();
+}
+
 // ---- 1: RGBA8, four levels, every level bit exact -----------------------------------------------------------------------
 NXTEST(upload_readback_rgba8_levels) {
     Rig r;
@@ -348,12 +389,15 @@ NXTEST(views_cube_array_3d) {
     {
         // A real 3D image: a 3D view and a 2D view of one slice.
         Tex vol;
-        CHECK(make_tex(vol, info(NVN_TEXTURE_TARGET_3D, 8, 8, 4, 1, NVN_FORMAT_RGBA8)));
+        CHECK(make_tex(vol, info(NVN_TEXTURE_TARGET_3D, 8, 8, 4, 2, NVN_FORMAT_RGBA8)));
         Texture* tv = vol.t.get();
         gpu::run_on_render_thread([&] {
             ViewRequest q;
             q.type = VK_IMAGE_VIEW_TYPE_3D;
             CHECK(gpu::tex_sampled_view(tv, q) != VK_NULL_HANDLE);
+            CHECK(gpu::tex_attachment_view(tv, 0, 0, 4, VK_FORMAT_UNDEFINED) != VK_NULL_HANDLE);
+            CHECK(gpu::tex_attachment_view(tv, 1, 0, 2, VK_FORMAT_UNDEFINED) != VK_NULL_HANDLE);
+            CHECK(gpu::tex_attachment_view(tv, 1, 0, 3, VK_FORMAT_UNDEFINED) == VK_NULL_HANDLE);
             q.type = VK_IMAGE_VIEW_TYPE_2D;
             CHECK(gpu::tex_sampled_view(tv, q) != VK_NULL_HANDLE);
         });
@@ -664,6 +708,8 @@ NXTEST(download_render_target_after_clear) {
             vkCmdClearColorImage(f.cb, gpu::tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &c, 1, &range);
             gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             gpu::tex_mark_gpu_written(t);
+            // This image was cleared before its first sample. Its original CPU backing is stale.
+            gpu::tex_ensure_current(t, f);
         });
         downloaded = gpu::download_texture(t);
         CHECK(downloaded);

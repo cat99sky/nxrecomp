@@ -180,7 +180,9 @@ void nvnMemoryPoolFlushMappedRange(const NVNmemoryPool* pool, ptrdiff_t offset, 
     if (!p || !p->base) return;
     uint64_t start = 0;
     const uint64_t n = clip_range(offset, size, p->size, start);
-    if (n) textures_cpu_wrote(p->base + start, n);
+    // A flushed range says the CPU wrote somewhere in it; the game gives it wider than that (a whole pool), so it does not count
+    // as evidence about a level the GPU wrote (textures_cpu_wrote's `precise`).
+    if (n) textures_cpu_wrote(p->base + start, n, false);
 }
 
 void nvnMemoryPoolInvalidateMappedRange(const NVNmemoryPool*, ptrdiff_t, size_t) {}
@@ -303,7 +305,7 @@ void nvnBufferFlushMappedRange(const NVNbuffer* buffer, ptrdiff_t offset, size_t
     if (!map) return;
     uint64_t start = 0;
     const uint64_t n = clip_range(offset, size, d.size, start);
-    if (n) textures_cpu_wrote(map + start, n);
+    if (n) textures_cpu_wrote(map + start, n, false);
 }
 
 void nvnBufferInvalidateMappedRange(const NVNbuffer*, ptrdiff_t, size_t) {}

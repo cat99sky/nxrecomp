@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -159,11 +160,13 @@ void pipeline_cache_flush() {
     if (!g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 300) save_cache();
 }
 
-bool GraphicsKey::operator==(const GraphicsKey& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
+// Memberwise copies into the cache need not preserve tail padding. Disk records retain their original size.
+constexpr size_t kGraphicsKeyBytes = offsetof(GraphicsKey, no_out) + sizeof(GraphicsKey::no_out);
+bool GraphicsKey::operator==(const GraphicsKey& o) const { return std::memcmp(this, &o, kGraphicsKeyBytes) == 0; }
 uint64_t GraphicsKey::hash() const {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(this);
     uint64_t h = 1469598103934665603ull;
-    for (size_t i = 0; i < sizeof *this; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    for (size_t i = 0; i < kGraphicsKeyBytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
     return h;
 }
 

@@ -5,6 +5,10 @@
 //    section pages, so one physical page can be seen at two guest addresses;
 //  - a Horizon-style vm map kept beside the real mappings for svcQueryMemory.
 #include "nxrt/memory.h"
+#ifdef __linux__
+#include "nxrt/linux_heap.h"
+#include <fcntl.h>
+#endif
 
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
@@ -60,6 +64,11 @@ std::map<uint64_t, VmInfo> g_vm;          // start -> block, guarded by g_vm_mu
 // ---- heap (guarded by g_heap_mu) ----
 std::mutex g_heap_mu;
 os::mem::Section g_section;
+#ifdef __linux__
+DmaHeapAllocator g_dma_heap_allocator = nullptr;
+bool g_is_dma_heap = false;
+uint64_t g_heap_generation = 0;
+#endif
 uint64_t g_heap_size = 0;
 std::vector<uint64_t> g_commit_bits;
 uint64_t g_committed = 0;
@@ -361,6 +370,21 @@ bool is_mapped(uint64_t addr, uint64_t size) {
 // ---------------------------------------------------------------------------------------------------------------------
 // heap section
 
+#ifdef __linux__
+void set_dma_heap_allocator(DmaHeapAllocator allocator) {
+    std::lock_guard lk(g_heap_mu);
+    g_dma_heap_allocator = allocator;
+}
+
+int duplicate_dma_heap(uint64_t* size, uint64_t* generation) {
+    std::lock_guard lk(g_heap_mu);
+    if (!g_is_dma_heap || !g_section.valid()) return -1;
+    *size = g_section.size;
+    *generation = g_heap_generation;
+    return fcntl(static_cast<int>(g_section.native), F_DUPFD_CLOEXEC, 3);
+}
+#endif
+
 bool heap_create(uint64_t reserve_bytes) {
     if (!initialised() && !init()) return false;
     std::lock_guard lk(g_heap_mu);
@@ -378,7 +402,11 @@ bool heap_create(uint64_t reserve_bytes) {
         return false;
     }
     os::mem::Section sec;
-    if (!os::mem::section_create(size, &sec)) {
+    auto allocate = os::mem::section_create;
+#ifdef __linux__
+    if (g_dma_heap_allocator) allocate = g_dma_heap_allocator;
+#endif
+    if (!allocate(size, &sec)) {
         NXLOG_E(kTag, "heap_create: creating the section of %llu MiB failed", static_cast<unsigned long long>(size >> 20));
         return false;
     }
@@ -389,6 +417,10 @@ bool heap_create(uint64_t reserve_bytes) {
         return false;
     }
     g_section = sec;
+#ifdef __linux__
+    g_is_dma_heap = g_dma_heap_allocator != nullptr;
+    ++g_heap_generation;
+#endif
     g_heap_size = size;
     g_commit_bits.assign((size / kPage + 63) / 64, 0);
     g_heap_cls.assign(static_cast<size_t>(size / kPage), 0);

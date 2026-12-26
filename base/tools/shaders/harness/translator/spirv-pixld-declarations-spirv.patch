@@ -9,13 +9,13 @@ copy under the build folder; the checkout in third_party stays untouched. The Ry
 +++ b/CodeGen/Spirv/Declarations.cs
 @@ -451,7 +451,7 @@
          {
-             SpvInstruction vec4FloatType = context.TypeVector(context.TypeFP32(), 4);
-             SpvInstruction floatType = context.TypeFP32();
--            SpvInstruction array8FloatType = context.TypeArray(context.TypeFP32(), context.Constant(context.TypeU32(), 8));
-+            SpvInstruction array8FloatType = context.TypeArray(context.TypeFP32(), context.Constant(context.TypeU32(), 7));
-             SpvInstruction array1FloatType = context.TypeArray(context.TypeFP32(), context.Constant(context.TypeU32(), 1));
+             var vec4FloatType = context.TypeVector(context.TypeFP32(), 4);
+             var floatType = context.TypeFP32();
+-            var array8FloatType = context.TypeArray(context.TypeFP32(), context.Constant(context.TypeU32(), 8));
++            var array8FloatType = context.TypeArray(context.TypeFP32(), context.Constant(context.TypeU32(), 7));
+             var array1FloatType = context.TypeArray(context.TypeFP32(), context.Constant(context.TypeU32(), 1));
  
-             SpvInstruction perVertexStructType = context.TypeStruct(true, vec4FloatType, floatType, array8FloatType, array1FloatType);
+             var perVertexStructType = context.TypeStruct(true, vec4FloatType, floatType, array8FloatType, array1FloatType);
 @@ -508,6 +508,11 @@
                  (builtIn, varType) = IoMap.GetSpirvBuiltIn(ioVariable);
                  isBuiltIn = true;

@@ -569,6 +569,13 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_aal = !headless && add_ext(VK_AMD_ANTI_LAG_EXTENSION_NAME, &aal);
     features_.external_memory_host = has_dext(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     if (features_.external_memory_host) dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+#ifdef __linux__
+    if (gpu().driver_id == VK_DRIVER_ID_MESA_RADV && has_dext(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+        has_dext(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
+        dev_exts.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+        dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    }
+#endif
     if (has_dext(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) { dev_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME); features_.push_descriptor = true; }
     a11.pNext = &a12; a12.pNext = &a13; a13.pNext = chain;
     VkPhysicalDeviceFeatures2 avail = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &a11};
@@ -781,7 +788,11 @@ bool Device::image_supported(const ImageDesc& d, std::string* why) {
     }
     if (val.result != VK_SUCCESS) return no(std::string(fmtbuf) + ": vkGetPhysicalDeviceImageFormatProperties2 says " + std::to_string(val.result) + " for this type/tiling/usage/flags");
     if (d.width > val.props.maxExtent.width || d.height > val.props.maxExtent.height || d.depth > val.props.maxExtent.depth)
-        return no(std::string(fmtbuf) + ": extent exceeds the device maximum");
+        return no(std::string(fmtbuf) + ": extent " + std::to_string(d.width) + "x" + std::to_string(d.height) + "x" +
+                  std::to_string(d.depth) + " (type " + std::to_string(static_cast<int>(d.type)) + ", tiling " +
+                  std::to_string(static_cast<int>(d.tiling)) + ", usage 0x" + std::to_string(d.usage) +
+                  ") exceeds the device maximum " + std::to_string(val.props.maxExtent.width) + "x" +
+                  std::to_string(val.props.maxExtent.height) + "x" + std::to_string(val.props.maxExtent.depth));
     if (d.mip_levels > val.props.maxMipLevels) return no(std::string(fmtbuf) + ": more mip levels than the device allows");
     if (d.array_layers > val.props.maxArrayLayers) return no(std::string(fmtbuf) + ": more array layers than the device allows");
     if (!(val.props.sampleCounts & d.samples)) return no(std::string(fmtbuf) + ": sample count not supported");

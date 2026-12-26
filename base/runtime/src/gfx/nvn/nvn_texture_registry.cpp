@@ -56,11 +56,67 @@ void texture_registry_remove_virtual(Texture* t) {
     g_virtual.erase(std::remove(g_virtual.begin(), g_virtual.end(), t), g_virtual.end());
 }
 
+void texture_note_cpu_write(Texture* t, uint64_t off, uint64_t len, bool precise) {
+    if (!t || !len) return;
+    if (off >= t->storage_size) { texture_note_cpu_write_all(t, precise); return; }
+    if (len > t->storage_size - off) len = t->storage_size - off;
+    std::lock_guard<std::mutex> lk(t->dirty_mu);
+    if (t->writes_all) {
+        if (t->writes_all_precise || !precise) return;      // covered already, by evidence at least as strong
+        t->writes_all = false;                              // keep the flushed whole storage, add this precise range
+        t->writes.push_back({0, t->storage_size, false, ++t->write_seq});
+    }
+    t->writes.push_back({off, off + len, precise, ++t->write_seq});
+    if (t->writes.size() > 128) {                           // many small writes: one whole-storage upload is cheaper
+        bool all_precise = true;
+        for (const Texture::Write& w : t->writes) all_precise = all_precise && w.precise;
+        t->writes.clear();
+        t->writes_all = true;
+        t->writes_all_precise = all_precise;
+        t->writes_all_id = t->write_seq;
+    }
+}
+
+void texture_note_cpu_write_all(Texture* t, bool precise) {
+    if (!t) return;
+    std::lock_guard<std::mutex> lk(t->dirty_mu);
+    if (precise) t->writes_all_precise = true;                  // the CPU wrote all of it: the strongest evidence
+    else if (!t->writes_all) t->writes_all_precise = false;     // a flushed range can never make the evidence precise
+    t->writes_all = true;
+    t->writes_all_id = ++t->write_seq;
+    if (precise) t->writes.clear();        // a broad flush must preserve evidence of earlier real writes
+}
+
+void texture_take_cpu_writes(Texture* t, std::vector<Texture::Write>& out, bool* all, bool* all_precise, uint64_t* mark) {
+    out.clear();
+    if (all) *all = true;
+    if (all_precise) *all_precise = true;
+    if (mark) *mark = 0;
+    if (!t) return;
+    std::lock_guard<std::mutex> lk(t->dirty_mu);
+    if (all) *all = t->writes_all;
+    if (all_precise) *all_precise = t->writes_all && t->writes_all_precise;
+    if (mark) *mark = t->write_seq;
+    out = t->writes;
+}
+
+void texture_clear_cpu_writes(Texture* t, uint64_t mark) {
+    if (!t) return;
+    std::lock_guard<std::mutex> lk(t->dirty_mu);
+    if (t->writes_all && t->writes_all_id <= mark) {            // the whole-storage write this snapshot took is consumed
+        t->writes_all = false;
+        t->writes_all_precise = true;
+        t->writes_all_id = 0;
+    }
+    t->writes.erase(std::remove_if(t->writes.begin(), t->writes.end(), [mark](const Texture::Write& w) { return w.id <= mark; }), t->writes.end());
+}
+
 namespace {
 void mark_dirty_list(std::vector<Ref<Texture>>& hit, uint64_t a, uint64_t b) {
     for (auto& t : hit) {
         tev(t.get(), "cpu_wrote", a, b - a);
         t->cpu_dirty.store(true);
+        texture_note_cpu_write_all(t.get(), true);
         gpu::mark_texture_cpu_dirty(t.get());
     }
 }
@@ -129,23 +185,31 @@ bool texture_hash_virtual(const Texture& t, uint64_t& hash) {
     return true;
 }
 
-void textures_cpu_wrote(const void* lo, uint64_t size) {
+void textures_cpu_wrote(const void* lo, uint64_t size, bool precise) {
     const uint64_t a = reinterpret_cast<uint64_t>(lo), b = a + size;
-    std::vector<Ref<Texture>> hit;
+    // Each hit carries the part of the texture's storage the write reached: the upload copies only that part of a texture whose other
+    // levels the GPU wrote (tex_ensure_current). A sparse texture's storage is reached through the mappings of its virtual pool.
+    struct Hit { Ref<Texture> t; uint64_t off, len; };
+    std::vector<Hit> hit;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         for (Texture* t : g_virtual) {
             MemoryPool* vp = t->vpool.get();
             if (!vp) continue;
+            const uint64_t t0 = t->voffset, t1 = t->voffset + t->storage_size;
+            bool any = false;
             std::lock_guard<std::mutex> vl(vp->vmu);
-            bool over = false;
             for (const MemoryPool::VirtualMap& m : vp->vmaps) {
                 if (!m.phys || !m.phys->base) continue;
                 const uint64_t pa = reinterpret_cast<uint64_t>(m.phys->base) + static_cast<uint64_t>(m.poff), pb = pa + m.size;
                 if (pa >= b || pb <= a) continue;
-                if (m.voff < t->voffset + t->storage_size && m.voff + m.size > t->voffset) { over = true; break; }
+                uint64_t v0 = m.voff + (std::max(a, pa) - pa), v1 = m.voff + (std::min(b, pb) - pa);
+                v0 = std::max(v0, t0);
+                v1 = std::min(v1, t1);
+                if (v0 >= v1) continue;
+                if (!any) { t->ref(); any = true; }
+                hit.push_back({Ref<Texture>::share(t), v0 - t0, v1 - v0});
             }
-            if (over) { t->ref(); hit.emplace_back(t); }
         }
         // textures start at or before b; a texture can start before a and reach into the range, so scan back a bounded amount
         auto it = g_by_start.upper_bound(b - 1);
@@ -153,15 +217,22 @@ void textures_cpu_wrote(const void* lo, uint64_t size) {
             --it;
             Texture* t = it->second;
             const uint64_t ts = it->first, te = ts + std::max<uint64_t>(t->storage_size, 1);
-            if (te > a && ts < b) { t->ref(); hit.emplace_back(t); }
-            else if (ts + (64ull << 20) < a) break;   // textures are far smaller than 64 MiB
+            if (te > a && ts < b) {
+                const uint64_t w0 = std::max(a, ts), w1 = std::min(b, te);
+                t->ref();
+                hit.push_back({Ref<Texture>::share(t), w0 - ts, w1 - w0});
+            } else if (ts + (64ull << 20) < a) {
+                break;   // textures are far smaller than 64 MiB
+            }
         }
     }
-    for (auto& t : hit) {
-        tx_mark("tx.flush", t.get());
-        tev(t.get(), "cpu_wrote", reinterpret_cast<uint64_t>(lo), size);
+    for (Hit& h : hit) {
+        Texture* t = h.t.get();
+        tx_mark("tx.flush", t);
+        tev(t, "cpu_wrote", reinterpret_cast<uint64_t>(lo), size);
         t->cpu_dirty.store(true);
-        gpu::mark_texture_cpu_dirty(t.get());
+        texture_note_cpu_write(t, h.off, h.len, precise);
+        gpu::mark_texture_cpu_dirty(t);
     }
 }
 

@@ -199,7 +199,11 @@ uint64_t cache_key_of(const Texture& t, const uint8_t* mem, const TexLayout& L, 
     meta.block_height = block_height;
     meta.pitch = L.pitch;
     meta.quality = static_cast<uint64_t>(quality);
-    return nxfmt::bc7_cache_key(mem, static_cast<size_t>(t.storage_size), meta);
+    const uint64_t key = nxfmt::bc7_cache_key(mem, static_cast<size_t>(t.storage_size), meta);
+    // Old block-linear entries can have the same storage size even when the mip pitches differ.
+    const uint32_t sparse_width = L.desc.sparse_tile_width_gobs;
+    const uint64_t sparse_key = sparse_width ? nxfmt::hash_seeded(&sparse_width, sizeof sparse_width, key) : key;
+    return L.desc.packaged_width_gobs ? nxfmt::hash_seeded(&L.desc.packaged_width_gobs, sizeof(uint32_t), sparse_key) : sparse_key;
 }
 
 // The VkFormat a cache file declares (magic, version and key checked), VK_FORMAT_UNDEFINED when there is no valid file.
@@ -438,7 +442,7 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
             for (uint32_t z = 0; z < g.d; ++z)
                 for (uint32_t y = 0; y < g.by; ++y) {
                     const uint64_t r = static_cast<uint64_t>(z) * g.by + y;
-                    const uint8_t* src = src_mem + static_cast<uint64_t>(layer) * (L.pitch * g.by * g.d) + r * L.pitch;
+                    const uint8_t* src = src_mem + static_cast<uint64_t>(layer) * (L.storage_size / L.layers) + r * L.pitch;
                     std::memcpy(lin.data() + static_cast<uint64_t>(layer) * g.slice + r * row, src, static_cast<size_t>(row));
                 }
     }

@@ -54,6 +54,7 @@ void texture_registered(Texture* t);   // the registration half of the above: on
 // nvnTextureReadTexels / CopyTextureToBuffer users that read render targets on the CPU). Waits for the GPU. False when the
 // texture has no GPU image yet or cannot be read back.
 bool download_texture(Texture* t);
+void preserve_texture_level(Texture* t, uint32_t level);
 
 // nvnDeviceSetWindowOriginMode / nvnDeviceSetDepthMode: the replay needs them to place viewports and the depth range.
 void set_window_modes(int origin_mode, int depth_mode);

@@ -13,6 +13,8 @@
 #include <cstring>
 #include <vector>
 
+#include "nxrt/log.h"
+
 #include "nvn_core.h"
 #include "nvn_gpu.h"
 #include "nvn_impl.h"
@@ -56,7 +58,7 @@ bool select_level_layer(const TexLayout& L, const NVNtextureView* view, uint32_t
 }
 
 uint64_t linear_layer_bytes(const TextureBuilderInfo& b, const TexLayout& L) {
-    const uint64_t rows = div_up(static_cast<uint64_t>(b.height), L.fmt->block_h);
+    const uint64_t rows = b.target == NVN_TEXTURE_TARGET_1D_ARRAY ? 1 : b.height;
     const uint64_t depth = b.target == NVN_TEXTURE_TARGET_3D ? static_cast<uint64_t>(b.depth) : 1;
     return L.pitch * rows * depth;
 }
@@ -80,21 +82,17 @@ Target resolve(const NVNtexture* texture, const NVNtextureView* view) {
 }
 
 // The region lies inside the selected level, and a compressed texture's region starts on a block boundary. The z range is
-// checked for 3D textures only: for arrays and cube maps the view's layer is the slice.
+// relative to the view for array and cube faces.
 bool region_ok(const Target& r, const NVNcopyRegion& g) {
     const TextureBuilderInfo& b = r.t->b;
     const uint64_t lw = std::max<uint32_t>(1u, static_cast<uint32_t>(b.width) >> r.level);
-    const uint64_t lh = std::max<uint32_t>(1u, static_cast<uint32_t>(b.height) >> r.level);
+    const uint64_t lh = b.target == NVN_TEXTURE_TARGET_1D_ARRAY ? 1u : std::max<uint32_t>(1u, static_cast<uint32_t>(b.height) >> r.level);
     if (g.xoffset < 0 || g.yoffset < 0 || g.width <= 0 || g.height <= 0) return false;
     if (static_cast<uint64_t>(g.xoffset) + static_cast<uint64_t>(g.width) > lw) return false;
     if (static_cast<uint64_t>(g.yoffset) + static_cast<uint64_t>(g.height) > lh) return false;
     if (g.xoffset % r.L.fmt->block_w || g.yoffset % r.L.fmt->block_h) return false;
-    if (r.is3d()) {
-        const uint64_t ld = std::max<uint32_t>(1u, static_cast<uint32_t>(b.depth) >> r.level);
-        if (g.zoffset < 0 || g.depth <= 0) return false;
-        if (static_cast<uint64_t>(g.zoffset) + static_cast<uint64_t>(g.depth) > ld) return false;
-    }
-    return true;
+    const uint64_t slices = r.is3d() ? std::max<uint32_t>(1, b.depth >> r.level) : r.L.layers - r.layer;
+    return g.zoffset >= 0 && g.depth > 0 && uint64_t(g.zoffset) + uint64_t(g.depth) <= slices;
 }
 
 void tight_strides(const Target& r, const NVNcopyRegion& g, int64_t& row, int64_t& image) {
@@ -108,18 +106,22 @@ void write_block_linear(const Target& r, const NVNcopyRegion& g, const uint8_t* 
     const uint32_t bx0 = static_cast<uint32_t>(g.xoffset / bw), by0 = static_cast<uint32_t>(g.yoffset / bh);
     const uint32_t nbx = static_cast<uint32_t>(div_up(g.width, bw)), nby = static_cast<uint32_t>(div_up(g.height, bh));
     const uint32_t z0 = r.is3d() ? static_cast<uint32_t>(g.zoffset) : 0, nz = r.is3d() ? static_cast<uint32_t>(g.depth) : 1;
-    const uint64_t slice = static_cast<uint64_t>(lv.linear_row_stride) * lv.blocks_y;
-
     uint8_t* tiled = r.t->mem + r.layer * r.L.layout.tiled_layer_stride + lv.tiled_offset;
-    std::vector<uint8_t> lin(lv.linear_slice_size);
-    tegra::untile_level(r.L.desc, lv, tiled, lin.data());
+    // Write only the blocks in the supplied rectangle. Retiling the entire mip
+    // dirties unrelated guest pages and can invalidate GPU-resident neighbours.
     for (uint32_t z = 0; z < nz; ++z)
         for (uint32_t y = 0; y < nby; ++y) {
-            const uint8_t* s = src + static_cast<int64_t>(z) * image + static_cast<int64_t>(y) * row;
-            uint8_t* dst = lin.data() + (z0 + z) * slice + static_cast<uint64_t>(by0 + y) * lv.linear_row_stride + uint64_t(bx0) * bpb;
-            std::memcpy(dst, s, static_cast<size_t>(nbx) * bpb);
+            const uint8_t* row_data = src + int64_t(z) * image + int64_t(y) * row;
+            for (uint32_t x = 0; x < nbx; ++x) {
+                if (16 % bpb == 0) {
+                    const auto dest = tegra::tiled_address(lv, bpb, bx0 + x, by0 + y, z0 + z);
+                    std::memcpy(tiled + dest, row_data + x * bpb, bpb);
+                } else {
+                    for (uint32_t byte = 0; byte < bpb; ++byte)
+                        tiled[tegra::tiled_address(lv, bpb, bx0 + x, by0 + y, z0 + z, byte)] = row_data[x * bpb + byte];
+                }
+            }
         }
-    tegra::tile_level(r.L.desc, lv, lin.data(), tiled);
 }
 
 void read_block_linear(const Target& r, const NVNcopyRegion& g, uint8_t* dst, int64_t row, int64_t image) {
@@ -173,9 +175,35 @@ void read_linear(const Target& r, const NVNcopyRegion& g, uint8_t* dst, int64_t 
         }
 }
 
+template<class Fn>
+void texel_slices(const Target& r, const NVNcopyRegion& g, int64_t image, Fn transfer) {
+    if (r.is3d()) {
+        transfer(r, g, int64_t{0});
+        return;
+    }
+    Target slice = r;
+    NVNcopyRegion rect = g;
+    rect.zoffset = 0;
+    rect.depth = 1;
+    for (int z = 0; z < g.depth; ++z) {
+        slice.layer = r.layer + g.zoffset + z;
+        transfer(slice, rect, z * image);
+    }
+}
+
 void write_texels(const Target& r, const NVNcopyRegion& g, const uint8_t* src, int64_t row, int64_t image) {
-    if (r.L.block_linear) write_block_linear(r, g, src, row, image);
-    else write_linear(r, g, src, row, image);
+    gpu::preserve_texture_level(r.t, r.level);
+    texel_slices(r, g, image, [&](const Target& slice, const NVNcopyRegion& rect, int64_t offset) {
+        if (r.L.block_linear) {
+            write_block_linear(slice, rect, src + offset, row, image);
+            const auto& lv = r.L.layout.levels[r.level];
+            texture_note_cpu_write(r.t, slice.layer * r.L.layout.tiled_layer_stride + lv.tiled_offset, lv.tiled_size);
+        } else {
+            write_linear(slice, rect, src + offset, row, image);
+            const auto len = linear_layer_bytes(r.t->b, r.L);
+            texture_note_cpu_write(r.t, slice.layer * len, len);
+        }
+    });
     be::tev(r.t, "write_texels");
     be::tx_mark("tx.write", r.t);
     r.t->cpu_dirty.store(true);
@@ -183,9 +211,11 @@ void write_texels(const Target& r, const NVNcopyRegion& g, const uint8_t* src, i
 }
 
 void read_texels(const Target& r, const NVNcopyRegion& g, uint8_t* dst, int64_t row, int64_t image) {
-    gpu::download_texture(r.t);
-    if (r.L.block_linear) read_block_linear(r, g, dst, row, image);
-    else read_linear(r, g, dst, row, image);
+    gpu::preserve_texture_level(r.t, r.level);
+    texel_slices(r, g, image, [&](const Target& slice, const NVNcopyRegion& rect, int64_t offset) {
+        if (r.L.block_linear) read_block_linear(slice, rect, dst + offset, row, image);
+        else read_linear(slice, rect, dst + offset, row, image);
+    });
 }
 
 NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* builder) {
@@ -263,8 +293,30 @@ ptrdiff_t nvnTextureGetViewOffset(const NVNtexture* texture, const NVNtextureVie
     Texture* t = tex_of(texture);
     if (!t) return 0;
     const TexLayout L = be::compute_texture_layout(t->b);
+    if (!L.valid) return 0;
     uint32_t level = 0, layer = 0;
-    if (!L.valid || !select_level_layer(L, view, level, layer)) return 0;
+    if (!select_level_layer(L, view, level, layer)) {
+        // Fix (2026-11-24, Yoshi): a per-level size table is built by differencing the view offsets of
+        // consecutive levels, so the caller asks for ONE LEVEL PAST THE LAST to get the end of the
+        // texture. Returning 0 there made the last table entry 0 - offset(last level) = -0xA00, which
+        // UE4's pool allocator aligned up to 4 GiB (BinnedAllocFromOS) and then asserted. The end
+        // offset is well defined: the levels before it sum to the texture's storage size.
+        // level == levels, layer 0: the texture's end. Any other rejected pair keeps answering 0.
+        int lvl = 0, lay = 0;
+        if (view) {
+            const TextureViewInfo v = decode(view);
+            if (v.has_levels) lvl = v.min_level;
+            if (v.has_layers) lay = v.min_layer;
+        }
+        if (lvl == static_cast<int>(L.levels) && lay == 0 && L.layers >= 1) {
+            static int logged = 0;
+            if (logged++ < 8)
+                NXLOG_I("nvn", "GetViewOffset level==levels (%u): returning the texture end %llu",
+                        L.levels, (unsigned long long)L.storage_size);
+            return static_cast<ptrdiff_t>(L.storage_size);
+        }
+        return 0;
+    }
     if (!L.block_linear) return static_cast<ptrdiff_t>(layer * linear_layer_bytes(t->b, L));
     return static_cast<ptrdiff_t>(L.layout.levels[level].tiled_offset + layer * L.layout.tiled_layer_stride);
 }
@@ -369,6 +421,10 @@ void nvnTextureWriteTexelsStrided(const NVNtexture* texture, const NVNtextureVie
     if (!region || !data) return;
     const Target r = resolve(texture, view);
     if (!r.ok || !region_ok(r, *region)) return;
+    int64_t tight_row, tight_image;
+    tight_strides(r, *region, tight_row, tight_image);
+    if (!row_stride) row_stride = tight_row;
+    if (!image_stride) image_stride = row_stride * static_cast<int64_t>(div_up(region->height, r.L.fmt->block_h));
     write_texels(r, *region, static_cast<const uint8_t*>(data), row_stride, image_stride);
 }
 
@@ -386,6 +442,10 @@ void nvnTextureReadTexelsStrided(const NVNtexture* texture, const NVNtextureView
     if (!region || !out) return;
     const Target r = resolve(texture, view);
     if (!r.ok || !region_ok(r, *region)) return;
+    int64_t tight_row, tight_image;
+    tight_strides(r, *region, tight_row, tight_image);
+    if (!row_stride) row_stride = tight_row;
+    if (!image_stride) image_stride = row_stride * static_cast<int64_t>(div_up(region->height, r.L.fmt->block_h));
     read_texels(r, *region, static_cast<uint8_t*>(out), row_stride, image_stride);
 }
 
@@ -399,6 +459,7 @@ void nvnTextureFlushTexels(const NVNtexture* texture, const NVNtextureView* view
     be::tev(t, "flush_texels");
     be::tx_mark("tx.flushtx", t);
     t->cpu_dirty.store(true);
+    texture_note_cpu_write_all(t, false);
     gpu::mark_texture_cpu_dirty(t);
 }
 
@@ -422,6 +483,14 @@ ptrdiff_t nvnTextureGetMemoryOffset(const NVNtexture* texture) {
 
 int nvnTextureGetStorageSize(const NVNtexture* texture) {
     Texture* t = tex_of(texture);
+    // Diagnostic (2026-11-24): the first queries of a texture's storage size, so a 0 (which the game would
+    // turn into a negative "remaining" per-level size) is visible instead of inferred.
+    if (t) {
+        static int logged = 0;
+        if (logged++ < 12)
+            NXLOG_I("nvn", "TextureGetStorageSize -> %llu (levels %u, %ux%u)", (unsigned long long)t->storage_size,
+                    t->b.levels, t->b.width, t->b.height);
+    }
     return t ? static_cast<int>(t->storage_size) : 0;
 }
 
@@ -449,8 +518,21 @@ uint64_t nvnTextureGetDebugID(const NVNtexture* texture) {
 
 size_t nvnTextureBuilderGetStorageSize(const NVNtextureBuilder* builder) {
     if (!builder) return 0;
-    const TexLayout L = be::compute_texture_layout(decode(builder));
-    return L.valid ? static_cast<size_t>(L.storage_size) : 0;
+    const auto b = decode(builder);
+    const TexLayout L = be::compute_texture_layout(b);
+    // Diagnostic (2026-11-24): a storage size of 0 here makes the game's per-level size table underflow
+    // (Yoshi: table[0..4] = 0x200 each, table[5] = 0xfffff600 = -5*0x200, so the entries sum to 0 mod 2^32,
+    // which is what "remaining = total - used" gives when total is 0). Log the descriptor of every 0.
+    if (!L.valid || L.storage_size == 0) {
+        static int logged = 0;
+        if (logged++ < 20) {
+            NXLOG_W("nvn", "TextureBuilderGetStorageSize -> 0 (valid %d): target %d format %d %ux%ux%u levels %u samples %u",
+                    L.valid ? 1 : 0, static_cast<int>(b.target), static_cast<int>(b.format),
+                    b.width, b.height, b.depth, b.levels, b.samples);
+        }
+        return 0;
+    }
+    return static_cast<size_t>(L.storage_size);
 }
 
 size_t nvnTextureBuilderGetStorageAlignment(const NVNtextureBuilder* builder) {
@@ -518,3 +600,4 @@ void register_api_texture() {
 }
 
 }  // namespace nxrt::nvn
+

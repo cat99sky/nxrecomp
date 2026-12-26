@@ -19,6 +19,7 @@
 // layout byte; Wonder docs/nvn/TILING.md (MIT) and runtime/src/nvn/nvn_texture_layout.cpp for the level and alignment rules.
 // No code was copied.
 #include "nvn_texture_layout.h"
+#include "nxrt/log.h"
 
 #include <algorithm>
 
@@ -43,6 +44,21 @@ uint32_t console_block_height(uint32_t block_rows) {
     return hh >= 128 ? 16 : hh >= 64 ? 8 : hh >= 32 ? 4 : hh >= 16 ? 2 : 1;
 }
 
+
+uint64_t levels_for_storage_range(const TextureBuilderInfo& b, uint64_t off, uint64_t len) {
+    const TexLayout L = compute_texture_layout(b);
+    if (!L.valid || !L.block_linear || L.levels == 0 || L.levels > 64) return ~0ull;   // no per-level layout: the caller copies every level
+    const uint64_t end = off + len;
+    uint64_t mask = 0;
+    for (uint32_t i = 0; i < L.levels; ++i) {
+        const tegra::LevelLayout& lv = L.layout.levels[i];
+        for (uint32_t l = 0; l < L.layers; ++l) {
+            const uint64_t lo = lv.tiled_offset + static_cast<uint64_t>(l) * L.layout.tiled_layer_stride;
+            if (lo < end && lo + lv.tiled_size > off) { mask |= 1ull << i; break; }
+        }
+    }
+    return mask;
+}
 
 bool sparse_tile_shape(int nvn_target, const FormatInfo* fmt, int out[3]) {
     if (!fmt || fmt->aspect != kAspectColor || fmt->bytes == 0) return false;
@@ -94,9 +110,8 @@ TexLayout compute_texture_layout(const TextureBuilderInfo& b) {
             multisample = true;
             break;
         case NVN_TEXTURE_TARGET_1D_ARRAY:
-            if (!depth_field) return out;
+            layers = h;
             h = 1;
-            layers = depth_field;
             break;
         case NVN_TEXTURE_TARGET_2D_ARRAY:
             if (!depth_field) return out;
@@ -112,7 +127,7 @@ TexLayout compute_texture_layout(const TextureBuilderInfo& b) {
             break;
         case NVN_TEXTURE_TARGET_CUBEMAP_ARRAY:
             if (!depth_field) return out;
-            layers = 6 * depth_field;
+            layers = depth_field;
             break;
         case NVN_TEXTURE_TARGET_3D:
             if (!depth_field) return out;
@@ -138,21 +153,21 @@ TexLayout compute_texture_layout(const TextureBuilderInfo& b) {
     out.levels = levels;
     out.layers = layers;
 
-    out.block_linear = (b.flags & NVN_TEXTURE_FLAGS_LINEAR) == 0 && !texel_buffer;
+    out.block_linear = !(b.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) && !texel_buffer;
     if (texel_buffer) {
         out.levels = 1;
         out.pitch = blocks_x * bpb;
         out.storage_size = out.pitch;
-        out.alignment = 0x10;
+        out.alignment = bpb == 12 ? 4 : bpb;
         out.valid = true;
         return out;
     }
     if (!out.block_linear) {
         if (b.stride < 0 || (b.stride > 0 && static_cast<uint64_t>(b.stride) < blocks_x * bpb)) return out;
         out.levels = 1;
-        out.pitch = b.stride > 0 ? static_cast<uint64_t>(b.stride) : align_up(blocks_x * bpb, 32);
-        out.storage_size = out.pitch * blocks_y * d * layers * samples;
-        out.alignment = 0x1000;
+        out.alignment = (b.flags & NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET) ? 128 : 32;
+        out.pitch = b.stride > 0 ? static_cast<uint64_t>(b.stride) : align_up(blocks_x * bpb, out.alignment);
+        out.storage_size = out.pitch * h * d * layers * samples;
         out.valid = true;
         return out;
     }
@@ -168,7 +183,14 @@ TexLayout compute_texture_layout(const TextureBuilderInfo& b) {
     ds.bytes_per_block = bpb;
     ds.linear_stride_align = 1;
     int tile[3] = {0, 0, 0};
-    if (is3d && (b.flags & NVN_TEXTURE_FLAGS_SPARSE) && sparse_tile_shape(b.target, out.fmt, tile) && tile[2] <= 16 && tile[1] / static_cast<int>(bh) >= 8) {
+    if (b.has_packaged_layout) {
+        const unsigned gy = b.packaged_layout[0] & 15, gz = b.packaged_layout[0] >> 4;
+        if (gy > 5 || gz > 5) return out;
+        ds.gob_blocks_y = 1u << gy;
+        ds.gob_blocks_z = is3d ? 1u << gz : 1;
+        const unsigned width = b.packaged_layout[1] & 15;
+        ds.packaged_width_gobs = width ? 1u << width : 0;
+    } else if (is3d && (b.flags & NVN_TEXTURE_FLAGS_SPARSE) && sparse_tile_shape(b.target, out.fmt, tile) && tile[2] <= 16 && tile[1] / static_cast<int>(bh) >= 8) {
         // A sparse volume is cut into 64 KiB tiles; a tile is whole GOB blocks, so the block shape is the tile's: rows of GOBs of its height, as deep
         // as the tile (the lighting probe volumes of the game: 2 GOBs high, 16 deep for 8 and 16 byte blocks)
         ds.gob_blocks_y = static_cast<uint32_t>(tile[1] / static_cast<int>(bh)) / 8;
@@ -178,15 +200,32 @@ TexLayout compute_texture_layout(const TextureBuilderInfo& b) {
         ds.gob_blocks_z = 16;
     } else {
         uint32_t gy = console_block_height(static_cast<uint32_t>(blocks_y));
-        if (b.has_packaged_layout && b.packaged_layout[0] <= 4) gy = 1u << b.packaged_layout[0];
+        // A sparse 2D texture is cut into 64 KiB tiles: a level that reaches a whole tile takes the tile's GOB width
+        // as its physical row pitch and the tile's height as its block height (nxnative, t_sparse_layout.c: 384x384
+        // DXT5 sparse is 32 GOB columns / 0x40000, plain is 24 / 0x30000); a level smaller than a tile keeps the
+        // automatic block height. The layout test test_nvn_sparse_2d.cpp has the 15 recorded streamed sizes.
+        if ((b.flags & NVN_TEXTURE_FLAGS_SPARSE) && !b.has_packaged_layout &&
+            sparse_tile_shape(b.target, out.fmt, tile) && b.target != NVN_TEXTURE_TARGET_1D && b.target != NVN_TEXTURE_TARGET_1D_ARRAY) {
+            ds.sparse_tile_width_gobs = (static_cast<uint32_t>(tile[0]) / bw) * bpb / 64;
+        }
         ds.gob_blocks_y = gy;
         ds.gob_blocks_z = 1;
     }
     out.layout = tegra::compute_layout(ds);
     if (!out.layout.valid || out.layout.levels.empty()) return out;
 
+    if ((b.flags & NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT) && !(b.flags & NVN_TEXTURE_FLAGS_SPARSE) && !b.has_packaged_layout &&
+        (ds.gob_blocks_y > 1 || ds.gob_blocks_z > 1)) {
+        auto minimal = ds;
+        minimal.gob_blocks_y = minimal.gob_blocks_z = 1;
+        auto candidate = tegra::compute_layout(minimal);
+        if (candidate.valid && candidate.tiled_layer_stride != out.layout.tiled_layer_stride) {
+            ds = minimal;
+            out.layout = std::move(candidate);
+        }
+    }
     out.storage_size = out.layout.tiled_layer_stride * layers * samples;
-    out.alignment = std::max<uint64_t>(0x200, 512ull * out.layout.levels[0].gob_blocks_y);
+    out.alignment = 512;
     if (b.flags & NVN_TEXTURE_FLAGS_SPARSE) {   // whole 64 KiB tiles
         out.storage_size = align_up(out.storage_size, 0x10000);
         out.alignment = std::max<uint64_t>(out.alignment, 0x10000);
