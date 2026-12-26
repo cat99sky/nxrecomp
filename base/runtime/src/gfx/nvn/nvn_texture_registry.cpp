@@ -205,7 +205,7 @@ bool texture_hash_virtual(const Texture& t, uint64_t& hash) {
     return true;
 }
 
-void textures_cpu_wrote(const void* lo, uint64_t size, bool precise) {
+void textures_cpu_wrote(const void* lo, uint64_t size, bool precise, bool (*ignore_page_hit)(Texture*)) {
     const uint64_t a = reinterpret_cast<uint64_t>(lo), b = a + size;
     // Each hit carries the part of the texture's storage the write reached: the upload copies only that part of a texture whose other
     // levels the GPU wrote (tex_ensure_current). A sparse texture's storage is reached through the mappings of its virtual pool.
@@ -245,6 +245,8 @@ void textures_cpu_wrote(const void* lo, uint64_t size, bool precise) {
     }
     for (Hit& h : hit) {
         Texture* t = h.t.get();
+        // Only page notifications from the render thread supply a filter. Explicit writes always win.
+        if (ignore_page_hit && ignore_page_hit(t)) continue;
         tx_mark("tx.flush", t);
         tev(t, "cpu_wrote", reinterpret_cast<uint64_t>(lo), size);
         t->cpu_dirty.store(true);

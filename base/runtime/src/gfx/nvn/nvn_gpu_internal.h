@@ -28,6 +28,23 @@ class FrameLimiter;
 
 namespace nxrt::nvn::be::gpu {
 
+// A shader may sample either aspect of the packed attachment independently.
+constexpr VkImageLayout ds_attachment_layout(VkImageAspectFlags sampled, bool combined) {
+    if (!sampled) return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if (combined && sampled == VK_IMAGE_ASPECT_DEPTH_BIT) return VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+    if (combined && sampled == VK_IMAGE_ASPECT_STENCIL_BIT) return VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+    return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+}
+constexpr bool depth_read_only(VkImageLayout l) {
+    return l == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL || l == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+}
+constexpr bool stencil_read_only(VkImageLayout l) {
+    return l == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL || l == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+}
+constexpr VkImageAspectFlags masked_clear_fallback(VkImageAspectFlags requested) {
+    return requested & VK_IMAGE_ASPECT_DEPTH_BIT;
+}
+
 bool on_render_thread();
 void flush_caches();              // writes the pipeline cache to disk now (the key file is appended as pipelines are created)
 gfx::Device& device();
@@ -152,6 +169,7 @@ void tex_poll_cpu_writes();   // start of a submission: textures of coherent poo
 void tex_transition(Texture* t, Frame& f, VkImageLayout layout);
 VkImageLayout tex_layout(Texture* t);
 // The texture has been (or is about to be) written by the GPU: no more uploads from memory until the CPU writes it.
+bool tex_page_unchanged(Texture* t);  // render thread only, for coarse write-watch notifications
 void tex_mark_gpu_written(Texture* t);
 // The same for one level (a copy or a clear of one level): an upload from the storage then leaves that level alone while it copies the
 // other levels the CPU wrote, which is what Unreal's streamer needs when it re-creates a texture with more levels (nvn_gpu_texture.cpp).
@@ -178,6 +196,7 @@ VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint
 VkFormat tex_attachment_format(Texture* t, VkFormat view_format);
 bool tex_can_clear_attachment(Texture* t, VkFormat view_format);
 // The image can be bound as a storage image (created with NVN_TEXTURE_FLAGS_IMAGE).
+bool copy_feedback_image(Texture* src, Texture* dst, Frame& f);
 bool tex_has_storage(Texture* t);
 // The layout a texture is sampled in: SHADER_READ_ONLY_OPTIMAL, or DEPTH_STENCIL_READ_ONLY_OPTIMAL for depth and stencil formats (so
 // the same layout serves a depth texture that is also the read-only depth attachment of the pass).

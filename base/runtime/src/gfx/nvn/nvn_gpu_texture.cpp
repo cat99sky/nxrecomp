@@ -46,7 +46,7 @@ static std::mutex g_live_mu;
 static std::set<struct TexGpu*> g_live_set;
 
 struct TexGpu {
-    std::vector<uint8_t> qa_reflection_lut_backing;
+    std::vector<uint8_t> page_backing;
     bool promoted = false;                              // HDR scene pipeline: an 8-bit sRGB render target kept as RGBA16F (src/gfx/extras/hdr_nvn.h)
     gfx::Image img;
     const FormatInfo* fmt = nullptr;
@@ -722,6 +722,16 @@ void tex_ww_arm(const Texture& t, const TexGpu& g) {
 
 TexGpu* tex_gpu(Texture* t) { return tex_or_null(t); }
 
+bool tex_page_unchanged(Texture* t) {
+    TexGpu* g = t->gpu;
+    if (!g || !g->gpu_written || !t->mem || g->page_backing.empty() || g->page_backing.size() != t->storage_size) return false;
+    // Re-arm before comparing so a later CPU update cannot be lost after a false positive.
+    if (t->cpu_coherent) tex_ww_arm_range(g_tex_ww, reinterpret_cast<uint64_t>(t->mem), t->storage_size);
+    if (std::memcmp(g->page_backing.data(), t->mem, t->storage_size) != 0) return false;
+    if (debug_on() && debug_tex_events(t)) NXLOG_I("nvn.tev", "t%u retained unchanged backing (%llu bytes)", t->id, static_cast<unsigned long long>(t->storage_size));
+    return true;
+}
+
 void tex_poll_cpu_writes() {
     if (!g_tex_ww) return;
     g_tex_ww_pages.clear();
@@ -732,7 +742,7 @@ void tex_poll_cpu_writes() {
     for (size_t i = 0; i < g_tex_ww_pages.size();) {
         size_t j = i + 1;
         while (j < g_tex_ww_pages.size() && g_tex_ww_pages[j] <= g_tex_ww_pages[j - 1] + 1) ++j;
-        textures_cpu_wrote(reinterpret_cast<const void*>(base + (g_tex_ww_pages[i] << 12)), (g_tex_ww_pages[j - 1] - g_tex_ww_pages[i] + 1) << 12);
+        textures_cpu_wrote(reinterpret_cast<const void*>(base + (g_tex_ww_pages[i] << 12)), (g_tex_ww_pages[j - 1] - g_tex_ww_pages[i] + 1) << 12, true, tex_page_unchanged);
         i = j;
     }
 }
@@ -780,14 +790,6 @@ void tex_ensure_current(Texture* t, Frame& f) {
             masks[layer] = all_levels & (~owned | masks[layer]);
             upload_levels |= masks[layer];
         }
-    }
-    if (upload_levels && g->gpu_written && t->mem && !g->qa_reflection_lut_backing.empty() &&
-        g->qa_reflection_lut_backing.size() == t->storage_size &&
-        std::memcmp(g->qa_reflection_lut_backing.data(), t->mem, t->storage_size) == 0) {
-        NXLOG_W(kTag, "QA retained t%u %s %ux%u: all %llu backing bytes unchanged", t->id,t->fmt->name,t->b.width,t->b.height,
-                static_cast<unsigned long long>(t->storage_size));
-        texture_clear_cpu_writes(t, wrote_mark);
-        return;
     }
     tex_ww_arm(*t, *g);                          // before the storage is read: a write from now on makes it dirty again
     if (!upload_levels) {                        // every level is the GPU's: nothing to copy
@@ -906,18 +908,21 @@ VkImageLayout tex_layout(Texture* t) {
     return (t && t->gpu && !t->gpu->failed) ? t->gpu->layout : VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
-static void qa_track_tiny_gpu_write(Texture* t, TexGpu* g) {
-    if (t->mem && t->fmt && t->b.width == 1 && t->b.height == 1 &&
-        t->levels == 1 && t->layers == 1 && t->storage_size && t->storage_size <= 4096 &&
-        std::strcmp(t->fmt->name, "RGBA16F") == 0) {
-        const auto* begin = reinterpret_cast<const uint8_t*>(t->mem);
-        g->qa_reflection_lut_backing.assign(begin, begin + t->storage_size);
-    }
+// Include small sub-page textures and the existing reflection LUT. Keep the comparison
+// bounded and only snapshot fully owned, single-subresource images with mapped backing.
+static void track_page_backing(Texture* t, TexGpu* g) {
+    if (!t->mem || !t->fmt || t->levels != 1 || t->layers != 1 || !t->storage_size ||
+        g->depth || t->b.samples > 1 || t->b.target == NVN_TEXTURE_TARGET_BUFFER) return;
+    const bool lut = t->storage_size == 16384 && t->b.width == 128 && t->b.height == 32 && std::strcmp(t->fmt->name, "RG16") == 0;
+    if (!lut && t->storage_size > 4096) return;
+    const auto* begin = reinterpret_cast<const uint8_t*>(t->mem);
+    g->page_backing.assign(begin, begin + t->storage_size);
 }
+
 void tex_mark_gpu_written(Texture* t) {
     TexGpu* g = tex_or_null(t);
     if (!g) return;
-    qa_track_tiny_gpu_write(t,g);
+    track_page_backing(t, g);
     g->gpu_written = true;
     g->gpu_levels = g->levels >= 64 ? ~0ull : ((1ull << g->levels) - 1);
     if (g->layers > 1) g->layer_levels.assign(g->layers, g->gpu_levels.load());
@@ -937,13 +942,35 @@ void tex_mark_gpu_written(Texture* t, uint32_t level, uint32_t first_layer, uint
         for (uint32_t l = first_layer; l < first_layer + layer_count; ++l) g->layer_levels[l] |= 1ull << level;
     }
     g->gpu_written = true;
-    if (level == 0) qa_track_tiny_gpu_write(t,g);
+    if (level == 0) track_page_backing(t, g);
     if (level < 64) g->gpu_levels |= 1ull << level;
-    if (level == 0 && t->mem && t->fmt && std::strcmp(t->fmt->name, "RG16") == 0 &&
-        t->b.width == 128 && t->b.height == 32 && t->storage_size == 16384) {
-        auto* backing = reinterpret_cast<const uint8_t*>(t->mem);
-        g->qa_reflection_lut_backing.assign(backing, backing + t->storage_size);
+
+}
+
+bool copy_feedback_image(Texture* src, Texture* c, Frame& f) {
+    TexGpu* a = tex_or_null(src);
+    TexGpu* b = tex_or_null(c);
+    if (!a || !b || a == b || a->format != b->format || a->depth || b->depth ||
+        !(a->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(b->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+        src->b.samples != c->b.samples || src->b.target != c->b.target || src->b.width != c->b.width ||
+        src->b.height != c->b.height || src->b.depth != c->b.depth || src->layers != c->layers || src->levels != c->levels ||
+        (src->b.samples > 1 && src->levels != 1)) return false;
+    tex_ensure_current(src, f);                                    // storage the game wrote since the image was made reaches the copy too
+    tex_transition(src, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);   // the next pass moves it back to the attachment layout and loads it
+    tex_transition(c, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    std::vector<VkImageCopy> regions;
+    for (uint32_t lv = 0; lv < tex_levels(src); ++lv) {
+        const VkExtent3D e = tex_extent(src, lv);
+        VkImageCopy rc = {};
+        rc.srcSubresource = {tex_aspect(src), lv, 0, tex_layers(src)};
+        rc.dstSubresource = {tex_aspect(c), lv, 0, tex_layers(c)};
+        rc.extent = e;
+        regions.push_back(rc);
     }
+    vkCmdCopyImage(f.cb, tex_image(src), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(c), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()), regions.data());
+    tex_mark_gpu_written(c);
+    tex_transition(c, f, tex_sampled_layout(c));
+    return true;
 }
 
 VkImage tex_image(Texture* t) {

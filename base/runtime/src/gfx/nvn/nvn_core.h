@@ -211,7 +211,7 @@ struct SamplerPool : Obj {
 void texture_registry_add(Texture* t);
 void texture_registry_remove(Texture* t);
 void texture_registry_detach_gpu();   // sets Texture::gpu to null on every registered texture (the images are being freed: gpu::tex_shutdown)
-void textures_cpu_wrote(const void* lo, uint64_t size, bool precise = true);   // marks every texture whose storage overlaps [lo, lo+size) cpu_dirty and tells the GPU layer
+void textures_cpu_wrote(const void* lo, uint64_t size, bool precise = true, bool (*ignore_page_hit)(Texture*) = nullptr);   // marks every texture whose storage overlaps [lo, lo+size) cpu_dirty and tells the GPU layer
 // The same, with the offsets inside the texture's storage, for the upload to narrow which levels it copies (nvn_gpu_texture.cpp).
 void texture_note_cpu_write(Texture* t, uint64_t off, uint64_t len, bool precise = true);
 void texture_note_cpu_write_all(Texture* t, bool precise = true);   // the whole storage: a flush, a remap, a write through the NVN API

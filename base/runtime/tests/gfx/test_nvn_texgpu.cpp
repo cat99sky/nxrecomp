@@ -27,6 +27,7 @@
 #include "nvn_enums.h"
 #include "nvn_format.h"
 #include "nvn_gpu.h"
+#include "nvn_mask_clear.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_texdata.h"
 #include "nvn_texprep.h"
@@ -889,13 +890,21 @@ NXTEST(depth_textures) {
             q.depth_aspect = false;
             CHECK(gpu::tex_sampled_view(ts, q) != VK_NULL_HANDLE);
         });
+        be::MaskClear mc;
+        REQUIRE(mc.init(*r.dev));
+        constexpr auto both = VK_IMAGE_ASPECT_STENCIL_BIT | VK_IMAGE_ASPECT_DEPTH_BIT;
+        CHECK_EQ(gpu::ds_attachment_layout(both, true), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        CHECK_EQ(gpu::ds_attachment_layout(0, true), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        CHECK_EQ(gpu::masked_clear_fallback(both), VK_IMAGE_ASPECT_DEPTH_BIT);
+        CHECK_EQ(gpu::masked_clear_fallback(VK_IMAGE_ASPECT_STENCIL_BIT), 0u);
         // Shadow projection resets stencil while keeping the scene depth aspect read-only.
         gfx::Buffer rb;
         gpu::run_frame_sync([&](Frame& f) {
-            if (r.dev->create_buffer(1024, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUse::Readback, &rb, "stencil readback") != VK_SUCCESS) return;
+            if (r.dev->create_buffer(5120, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUse::Readback, &rb, "stencil readback") != VK_SUCCESS) return;
             VkRenderingAttachmentInfo depth = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             depth.imageView = gpu::tex_attachment_view(ts, 0, 0, 1, VK_FORMAT_UNDEFINED);
-            depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+            depth.imageLayout = gpu::ds_attachment_layout(VK_IMAGE_ASPECT_DEPTH_BIT, true);
+            CHECK(gpu::depth_read_only(depth.imageLayout) && !gpu::stencil_read_only(depth.imageLayout));
             depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             gpu::tex_transition(ts, f, depth.imageLayout);
@@ -912,17 +921,38 @@ NXTEST(depth_textures) {
             ca.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
             const VkClearRect rect = {{{0, 0}, {16, 32}}, 0, 1};
             vkCmdClearAttachments(f.cb, 1, &ca, 1, &rect);
+            const VkFormat fmt = gpu::tex_vk_format(ts);
+            const VkFormat none[1] = {};
+            CHECK(mc.record_depth_stencil(f.cb, none, 0, fmt, true, 1, false, 0, 0x0f, 0xa5, {{16, 0}, {8, 32}}));
+            CHECK(!mc.record_depth_stencil(f.cb, none, 0, fmt, true, 3, false, 0, 0xf0, 0xff, ri.renderArea));
+            vkCmdEndRendering(f.cb);
+            depth.imageLayout = stencil.imageLayout = gpu::ds_attachment_layout(VK_IMAGE_ASPECT_STENCIL_BIT, true);
+            CHECK(!gpu::depth_read_only(depth.imageLayout) && gpu::stencil_read_only(depth.imageLayout));
+            gpu::tex_transition(ts, f, depth.imageLayout);
+            stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            depth.clearValue.depthStencil.depth = 1.f;
+            vkCmdBeginRendering(f.cb, &ri);
+            ca.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            vkCmdClearAttachments(f.cb, 1, &ca, 1, &rect);
             vkCmdEndRendering(f.cb);
             gpu::tex_transition(ts, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             VkBufferImageCopy c = {};
             c.imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1};
             c.imageExtent = {32, 32, 1};
             vkCmdCopyImageToBuffer(f.cb, gpu::tex_image(ts), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &c);
+            c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            c.bufferOffset = 1024;
+            vkCmdCopyImageToBuffer(f.cb, gpu::tex_image(ts), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &c);
         });
         if (rb) {
             r.dev->invalidate_buffer(rb);
-            for (int i = 0; i < 1024; ++i)
-                CHECK_EQ(static_cast<const uint8_t*>(rb.mapped)[i], i % 32 < 16 ? 0 : 0x37);
+            const auto* bytes = static_cast<const uint8_t*>(rb.mapped);
+            const auto* z = reinterpret_cast<const uint32_t*>(bytes + 1024);
+            for (int i = 0; i < 1024; ++i) {
+                CHECK_EQ(bytes[i], i % 32 < 16 ? 0 : i % 32 < 24 ? 0x35 : 0x37);
+                CHECK_EQ((z[i] & 0x7fffffffu) != 0, i % 32 >= 16);
+            }
             r.dev->destroy_buffer(rb);
         } else {
             CHECK(false);
@@ -1140,6 +1170,73 @@ NXTEST(cpu_dirty_and_gpu_written) {
         CHECK(first_diff(got, gpu_content) < 0);
         std::printf("    uploads: first %llu, after CPU write %llu, after GPU write %llu\n", static_cast<unsigned long long>(u0),
                     static_cast<unsigned long long>(u1), static_cast<unsigned long long>(u2));
+    }
+    teardown(r);
+}
+
+NXTEST(shared_page_and_explicit_upload) {
+    Rig r;
+    REQUIRE(bring_up(r));
+    {
+        Tex x;
+        REQUIRE(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 4, 4, 1, 1, NVN_FORMAT_RGBA8)));
+        Texture* t = x.t.get();
+        be::texture_registry_add(t);
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_ensure_current(t, f);
+            gpu::tex_mark_gpu_written(t);
+            be::textures_cpu_wrote(t->mem, t->storage_size, true, gpu::tex_page_unchanged);
+            CHECK(!t->cpu_dirty.load());
+            be::textures_cpu_wrote(t->mem, t->storage_size, true);
+            CHECK(t->cpu_dirty.load());
+            gpu::tex_ensure_current(t, f);
+            gpu::tex_mark_gpu_written(t);
+            x.mem[0] = 75;
+            be::textures_cpu_wrote(t->mem, t->storage_size, true, gpu::tex_page_unchanged);
+            CHECK(t->cpu_dirty.load());
+            gpu::tex_ensure_current(t, f);
+        });
+        be::texture_registry_remove(t);
+        std::vector<uint8_t> data;
+        REQUIRE(read_back(*r.dev, t, x.L, data));
+        CHECK_EQ(data[0], 75);
+    }
+    teardown(r);
+}
+
+NXTEST(msaa_feedback_copy) {
+    Rig r;
+    REQUIRE(bring_up(r));
+    {
+        Tex a, b, out;
+        auto ms = info(NVN_TEXTURE_TARGET_2D_MULTISAMPLE, 16, 16, 1, 1, NVN_FORMAT_RGBA8);
+        ms.samples = 4;
+        REQUIRE(make_tex(a, ms));
+        REQUIRE(make_tex(b, ms));
+        REQUIRE(make_tex(out, info(NVN_TEXTURE_TARGET_2D, 16, 16, 1, 1, NVN_FORMAT_RGBA8)));
+        Texture *src = a.t.get(), *dst = b.t.get(), *single = out.t.get();
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_transition(src, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkClearColorValue value{};
+            value.float32[1] = 1.f;
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(f.cb, gpu::tex_image(src), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
+            gpu::tex_mark_gpu_written(src);
+            CHECK(!gpu::copy_feedback_image(src, single, f));
+            CHECK(gpu::copy_feedback_image(src, dst, f));
+            CHECK_EQ(gpu::tex_layout(dst), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            gpu::tex_transition(dst, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            gpu::tex_transition(single, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkImageResolve rr{};
+            rr.srcSubresource = rr.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            rr.extent = {16, 16, 1};
+            vkCmdResolveImage(f.cb, gpu::tex_image(dst), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              gpu::tex_image(single), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rr);
+            gpu::tex_mark_gpu_written(single);
+        });
+        std::vector<uint8_t> data;
+        REQUIRE(read_back(*r.dev, single, out.L, data));
+        for (size_t k = 0; k < data.size(); ++k) CHECK_EQ(data[k], k % 4 == 1 ? 255 : 0);
     }
     teardown(r);
 }
