@@ -2045,14 +2045,21 @@ void run_list(const CmdList& list, int depth) {
                         g_occ_active = -1;
                     }
                     if (p.address) {
-                        rep.counter = 0;
-                        g_reports[p.address] = kReportUnknown;
-                        do_write_memory(p.address, &rep, sizeof rep);
+                        note_report(p.address, kReportUnknown);
                         BufRef b = resolve_buffer(p.address, sizeof rep);
                         if (b.ok && g_occ_last >= 0) {
+                            // Follow nxnative post_counter_publish: count first, timestamp last. A transient zero can
+                            // be mistaken for a completed, fully occluded result by the guest.
+                            memory_barrier(F->cb);
+                            gpu_wrote(p.address, sizeof rep, kWriteUpdate);
                             vkCmdCopyQueryPoolResults(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_last), 1, b.buffer, b.offset, 16,
                                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
                             memory_barrier(F->cb);
+                            vkCmdUpdateBuffer(F->cb, b.buffer, b.offset + sizeof rep.counter, sizeof rep.timestamp, &rep.timestamp);
+                            memory_barrier(F->cb);
+                        } else {
+                            rep.counter = 0;
+                            do_write_memory(p.address, &rep, sizeof rep);
                         }
                     }
                     break;
