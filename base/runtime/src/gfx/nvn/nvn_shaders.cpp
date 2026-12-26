@@ -759,7 +759,6 @@ bool ShaderCache::open(const std::string& dir) {
 }
 
 namespace {
-void dump_block(const std::string& dir, const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size);
 void dump_missing_block(const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size);
 }
 
@@ -773,7 +772,6 @@ const ShaderInfo* ShaderCache::find(const uint8_t* code, const uint8_t* control)
         return nullptr;
     }
     std::string hash = shader_hash(code, c.code_size);
-    if (!nvn_debug().dump_all.empty()) dump_block(nvn_debug().dump_all, hash, code, control, c.code_size);   // the corpus of every submitted block
     std::lock_guard lk(lock_);
     if (!open_) {   // no cache at all: every block is missing, and still goes to [nvn] dump_missing
         dump_missing_block(hash, code, control, c.code_size);
@@ -784,15 +782,16 @@ const ShaderInfo* ShaderCache::find(const uint8_t* code, const uint8_t* control)
 }
 
 namespace {
-// A folder in the layout of the shader corpus (code_<hash>.bin, ctrl_<hash>.bin, manifest.tsv), so `spirv_harness --batch
-// <folder>` can translate it. The stage is the word at control +0x714 (0 vertex, 1 fragment, 2 geometry, 5 compute).
-// [nvn] dump_missing uses it for the blocks the cache has no translation for; [nvn] dump_all for every block the game submits.
-void dump_block(const std::string& dir, const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size) {
+// [nvn] dump_missing (NXRT_NVN_DUMP_MISSING): a folder that receives every block the cache has no translation for, in the layout of
+// the shader corpus (code_<hash>.bin, ctrl_<hash>.bin, manifest.tsv), so `spirv_harness --batch <folder>` can translate it.
+// The stage is the word at control +0x714 (0 vertex, 1 fragment, 2 geometry, 5 compute).
+void dump_missing_block(const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size) {
+    const std::string& dir = nvn_debug().dump_missing;
     if (dir.empty()) return;
     static std::mutex mu;
     static std::unordered_set<std::string> done;
     std::lock_guard<std::mutex> lk(mu);
-    if (!done.insert(dir + "|" + hash).second) return;
+    if (!done.insert(hash).second) return;
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     constexpr uint32_t kCtrlBytes = 0x880;
@@ -816,9 +815,6 @@ void dump_block(const std::string& dir, const std::string& hash, const uint8_t* 
     std::snprintf(row, sizeof row, "run_%s\t%s\t0x0\t0x%x\t0x0\t0x%x\t0x%x\t0x%x\t0x%x\t0x%x\t%s\tcode_%s.bin\tctrl_%s.bin\n", hash.c_str(), stage, code_size,
                   kCtrlBytes, c.program_start, c.program_size, c.const_offset, c.const_size, hash.c_str(), hash.c_str(), hash.c_str());
     m << row;
-}
-void dump_missing_block(const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size) {
-    dump_block(nvn_debug().dump_missing, hash, code, control, code_size);
 }
 }  // namespace
 

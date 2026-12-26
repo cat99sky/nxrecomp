@@ -606,4 +606,3 @@ void register_api_texture() {
 }
 
 }  // namespace nxrt::nvn
-
