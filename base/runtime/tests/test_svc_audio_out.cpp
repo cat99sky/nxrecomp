@@ -163,7 +163,15 @@ NXTEST(audout_start_stop_state) {
 
 NXTEST(audout_play_two_buffers_release_and_count) {
     nxsvc::Env env;
-    nxrt::audio::NullSink* sink = use_null_sink();
+    struct SampleSink : audio::NullSink {
+        int16_t first_sample = 0;
+        uint32_t write(const int16_t* pcm, uint32_t frames) override {
+            if (frames) first_sample = pcm[0];
+            return NullSink::write(pcm, frames);
+        }
+    };
+    auto sink = std::make_shared<SampleSink>();
+    audio::set_sink(sink);
     nxsvc::Session audout = nxsvc::connect("audout:u");
     REQUIRE(audout.valid());
     nxsvc::Session out;
@@ -179,7 +187,9 @@ NXTEST(audout_play_two_buffers_release_and_count) {
     static int16_t samples_a[kFrames10ms * 2];
     static int16_t samples_b[kFrames10ms * 2];
     OutBuffer a{0, reinterpret_cast<uint64_t>(samples_a), sizeof samples_a, kBytes10ms, 0};
-    OutBuffer b{0, reinterpret_cast<uint64_t>(samples_b), sizeof samples_b, kBytes10ms, 0};
+    samples_b[0] = 1379;
+    // The final playback descriptor word is unused and can contain arbitrary data.
+    OutBuffer b{0, reinterpret_cast<uint64_t>(samples_b), sizeof samples_b, kBytes10ms, UINT64_MAX};
     CHECK(out.call(3, nxsvc::Args().u64(0x1001).buf_a(&a, sizeof a)).ok());   // AppendAudioOutBuffer
     CHECK(out.call(3, nxsvc::Args().u64(0x1002).buf_a(&b, sizeof b)).ok());
 
@@ -196,6 +206,7 @@ NXTEST(audout_play_two_buffers_release_and_count) {
 
     // The sink received the 960 frames, opened stereo at 48 kHz on the first start.
     CHECK_EQ(sink->total_frames, 960ull);
+    CHECK_EQ(sink->first_sample, 1379);
     CHECK_EQ(sink->rate, 48000u);
     CHECK_EQ(sink->channels, 2u);
     CHECK(out.call(2).ok());

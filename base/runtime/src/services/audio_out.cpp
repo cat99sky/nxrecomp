@@ -269,13 +269,16 @@ uint32_t Stream::append(uint64_t tag, const Desc& d) {
     e.tag = tag;
     e.bytes = d.size;
     e.frames = static_cast<uint32_t>(std::min<uint64_t>(d.size / (channels_ * 2u), 0xFFFFFFFFu));
-    const bool in_range = d.offset <= d.capacity && d.size <= d.capacity - d.offset;
-    if (in_range && d.size && guest_readable(d.buffer + d.offset, d.size)) {
-        e.samples = d.buffer + d.offset;
+    // AudioOut consumes the data pointer and data size directly. Games may
+    // leave the final descriptor word uninitialized on playback.
+    const uint64_t offset = dir_ == Dir::Out ? 0 : d.offset;
+    const bool in_range = offset <= d.capacity && d.size <= d.capacity - offset;
+    if (in_range && d.size && offset <= UINT64_MAX - d.buffer && guest_readable(d.buffer + offset, d.size)) {
+        e.samples = d.buffer + offset;
     } else if (d.size) {
         NXLOG_W("audout", "sample buffer %#llx (%llu bytes at %llu of %llu) is not readable: played as silence",
                 static_cast<unsigned long long>(d.buffer), static_cast<unsigned long long>(d.size),
-                static_cast<unsigned long long>(d.offset), static_cast<unsigned long long>(d.capacity));
+                static_cast<unsigned long long>(offset), static_cast<unsigned long long>(d.capacity));
     }
     std::lock_guard<std::mutex> lk(mu_);
     if (queue_.size() + released_.size() >= kMaxBuffers) return kResBufferCountFull;
