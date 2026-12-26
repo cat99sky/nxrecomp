@@ -889,6 +889,44 @@ NXTEST(depth_textures) {
             q.depth_aspect = false;
             CHECK(gpu::tex_sampled_view(ts, q) != VK_NULL_HANDLE);
         });
+        // Shadow projection resets stencil while keeping the scene depth aspect read-only.
+        gfx::Buffer rb;
+        gpu::run_frame_sync([&](Frame& f) {
+            if (r.dev->create_buffer(1024, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUse::Readback, &rb, "stencil readback") != VK_SUCCESS) return;
+            VkRenderingAttachmentInfo depth = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            depth.imageView = gpu::tex_attachment_view(ts, 0, 0, 1, VK_FORMAT_UNDEFINED);
+            depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+            depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            gpu::tex_transition(ts, f, depth.imageLayout);
+            VkRenderingAttachmentInfo stencil = depth;
+            stencil.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            stencil.clearValue.depthStencil.stencil = 0x37;
+            VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, 0}, {32, 32}};
+            ri.layerCount = 1;
+            ri.pDepthAttachment = &depth;
+            ri.pStencilAttachment = &stencil;
+            vkCmdBeginRendering(f.cb, &ri);
+            VkClearAttachment ca = {};
+            ca.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+            const VkClearRect rect = {{{0, 0}, {16, 32}}, 0, 1};
+            vkCmdClearAttachments(f.cb, 1, &ca, 1, &rect);
+            vkCmdEndRendering(f.cb);
+            gpu::tex_transition(ts, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy c = {};
+            c.imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1};
+            c.imageExtent = {32, 32, 1};
+            vkCmdCopyImageToBuffer(f.cb, gpu::tex_image(ts), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &c);
+        });
+        if (rb) {
+            r.dev->invalidate_buffer(rb);
+            for (int i = 0; i < 1024; ++i)
+                CHECK_EQ(static_cast<const uint8_t*>(rb.mapped)[i], i % 32 < 16 ? 0 : 0x37);
+            r.dev->destroy_buffer(rb);
+        } else {
+            CHECK(false);
+        }
         CHECK_EQ(uploads1 - uploads0, 0ull);
     }
     teardown(r);
