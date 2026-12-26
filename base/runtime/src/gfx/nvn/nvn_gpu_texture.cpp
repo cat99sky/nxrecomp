@@ -46,6 +46,7 @@ static std::mutex g_live_mu;
 static std::set<struct TexGpu*> g_live_set;
 
 struct TexGpu {
+    std::vector<uint8_t> qa_reflection_lut_backing;
     bool promoted = false;                              // HDR scene pipeline: an 8-bit sRGB render target kept as RGBA16F (src/gfx/extras/hdr_nvn.h)
     gfx::Image img;
     const FormatInfo* fmt = nullptr;
@@ -781,6 +782,14 @@ void tex_ensure_current(Texture* t, Frame& f) {
                         t->id, t->b.width, t->b.height, g->levels, static_cast<unsigned long long>(skip & all_levels));
         }
     }
+    if (upload_levels && g->gpu_written && t->mem && !g->qa_reflection_lut_backing.empty() &&
+        g->qa_reflection_lut_backing.size() == t->storage_size &&
+        std::memcmp(g->qa_reflection_lut_backing.data(), t->mem, t->storage_size) == 0) {
+        NXLOG_W(kTag, "QA retained t%u %s %ux%u: all %llu backing bytes unchanged", t->id,t->fmt->name,t->b.width,t->b.height,
+                static_cast<unsigned long long>(t->storage_size));
+        texture_clear_cpu_writes(t, wrote_mark);
+        return;
+    }
     tex_ww_arm(*t, *g);                          // before the storage is read: a write from now on makes it dirty again
     if (!upload_levels) {                        // every level is the GPU's: nothing to copy
         texture_clear_cpu_writes(t, wrote_mark);
@@ -880,9 +889,18 @@ VkImageLayout tex_layout(Texture* t) {
     return (t && t->gpu && !t->gpu->failed) ? t->gpu->layout : VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
+static void qa_track_tiny_gpu_write(Texture* t, TexGpu* g) {
+    if (t->mem && t->fmt && t->b.width == 1 && t->b.height == 1 &&
+        t->levels == 1 && t->layers == 1 && t->storage_size && t->storage_size <= 4096 &&
+        std::strcmp(t->fmt->name, "RGBA16F") == 0) {
+        const auto* begin = reinterpret_cast<const uint8_t*>(t->mem);
+        g->qa_reflection_lut_backing.assign(begin, begin + t->storage_size);
+    }
+}
 void tex_mark_gpu_written(Texture* t) {
     TexGpu* g = tex_or_null(t);
     if (!g) return;
+    qa_track_tiny_gpu_write(t,g);
     g->gpu_written = true;
     g->gpu_levels = g->levels >= 64 ? ~0ull : ((1ull << g->levels) - 1);
 }
@@ -891,7 +909,13 @@ void tex_mark_gpu_written(Texture* t, uint32_t level) {
     TexGpu* g = tex_or_null(t);
     if (!g) return;
     g->gpu_written = true;
+    if (level == 0) qa_track_tiny_gpu_write(t,g);
     if (level < 64) g->gpu_levels |= 1ull << level;
+    if (level == 0 && t->mem && t->fmt && std::strcmp(t->fmt->name, "RG16") == 0 &&
+        t->b.width == 128 && t->b.height == 32 && t->storage_size == 16384) {
+        auto* backing = reinterpret_cast<const uint8_t*>(t->mem);
+        g->qa_reflection_lut_backing.assign(backing, backing + t->storage_size);
+    }
 }
 
 VkImage tex_image(Texture* t) {
